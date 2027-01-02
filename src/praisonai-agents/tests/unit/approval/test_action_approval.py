@@ -1,7 +1,7 @@
 """A tool names the actions that ask for approval first (``approval_actions``)."""
 import asyncio
 import functools
-from types import MappingProxyType, SimpleNamespace
+from types import MappingProxyType, MethodType, SimpleNamespace
 
 import pytest
 
@@ -155,6 +155,121 @@ def test_a_method_for_one_action_is_judged_by_its_name():
     assert action_approval_risk(mail.list_mail, {}) is None
 
 
+def _logged(function):
+    @functools.wraps(function)
+    def logged(*args, **kwargs):
+        return function(*args, **kwargs)
+    return logged
+
+
+class _Logged:
+    """The same decorator, written as a class."""
+
+    def __init__(self, function):
+        functools.update_wrapper(self, function)
+        self.func = function
+
+    def __call__(self, *args, **kwargs):
+        return self.func(*args, **kwargs)
+
+    def __get__(self, owner, kind=None):
+        return self if owner is None else MethodType(self, owner)
+
+
+class DecoratedMailTool(MailTool):
+    run = _logged(MailTool.run)
+    send_mail = _logged(MailTool.send_mail)
+    list_mail = _logged(_logged(MailTool.list_mail))
+    forward = _Logged(MailTool.send_mail)
+    archive = classmethod(_logged(lambda cls, to="a": "archived"))
+    send_note = functools.partialmethod(MailTool.send_mail, to="a")
+
+
+def test_a_decorated_method_asks_the_same():
+    mail = DecoratedMailTool()
+    assert action_approval_risk(mail.run, {"action": "archive"}) == "medium"
+    assert action_approval_risk(mail.run, {}) is None
+    assert action_approval_risk(mail.send_mail, {"to": "a"}) == "high"
+    assert action_approval_risk(mail.list_mail, {}) is None
+    assert action_approval_risk(mail.forward, {"to": "a"}) == "high"
+    assert action_approval_risk(mail.archive, {}) == "high"
+    for wrap in (functools.partial, tool, _logged):
+        assert action_approval_risk(wrap(mail.send_mail), {"to": "a"}) == "high"
+        assert action_approval_risk(wrap(mail.list_mail), {}) is None
+
+
+@pytest.mark.parametrize("mail", [MailTool(), DecoratedMailTool()])
+def test_a_partial_of_the_class_and_its_tool_is_the_method(mail):
+    kind = type(mail)
+    assert action_approval_risk(functools.partial(kind.send_mail, mail), {"to": "a"}) == "high"
+    assert action_approval_risk(functools.partial(kind.send_mail, self=mail), {"to": "a"}) == "high"
+    assert action_approval_risk(functools.partial(kind.list_mail, mail), {}) is None
+    assert action_approval_risk(functools.partial(kind.run, mail, "send"), {}) == "high"
+    assert action_approval_risk(functools.partial(kind.run, mail), {"action": "list"}) is None
+
+
+def test_a_partial_of_a_parent_method_is_that_method():
+    class Sub(MailTool):
+        forward = _logged(MailTool.send_mail)
+
+        def send_mail(self, to):
+            return super().send_mail(to)
+
+    class Renamed(MailTool):
+        def _send(self, to):
+            return to
+
+        _send.__name__ = "send_mail"
+        deliver = _send
+
+    assert action_approval_risk(functools.partial(MailTool.send_mail, Sub()), {"to": "a"}) == "high"
+    assert action_approval_risk(functools.partial(MailTool.list_mail, Sub()), {}) is None
+    assert action_approval_risk(functools.partial(Sub.forward, Sub()), {"to": "a"}) == "high"
+    assert action_approval_risk(functools.partial(Renamed.deliver, Renamed()), {"to": "a"}) == "high"
+    assert action_approval_risk(functools.partial(object.__repr__), {}) is None
+
+
+def test_a_method_without_a_name_asks():
+    mail = MailTool()
+    assert action_approval_risk(MethodType(functools.partial(MailTool.send_mail), mail), {"to": "a"}) == "high"
+
+
+def test_a_method_asks_its_own_tool_first():
+    class OtherTool(MailTool):
+        approval_actions = {"list_mail": "low"}
+        list_mail = functools.wraps(MailTool().list_mail)(lambda self: "listed")
+
+    assert action_approval_risk(OtherTool().list_mail, {}) == "low"
+
+
+def test_many_decorators_keep_the_level():
+    send = MailTool().send_mail
+    for _ in range(10):
+        send = _logged(send)
+    assert action_approval_risk(send, {"to": "a"}) == "high"
+
+
+def test_a_partialmethod_is_the_method_it_calls():
+    mail = DecoratedMailTool()
+    assert action_approval_risk(mail.send_note, {}) == "high"
+    assert action_approval_risk(_logged(mail.send_note), {}) == "high"
+
+
+def test_a_method_that_stands_for_the_method_of_a_tool_asks():
+    class Box:
+        send = functools.wraps(MailTool().send_mail)(lambda self, to: to)
+
+    assert action_approval_risk(Box().send, {"to": "a"}) == "high"
+
+
+def test_a_tool_that_wraps_itself_ends():
+    def note(text):
+        return text
+
+    note.__wrapped__ = note
+    assert action_approval_risk(note, {"action": "send"}) is None
+
+
 def _call(agent, mode, name, arguments):
     if mode == "sync":
         return agent.execute_tool(name, arguments)
@@ -172,6 +287,18 @@ def test_only_the_listed_action_asks(mode):
     assert [r.risk_level for r in backend.requests] == ["high"]
     backend.approved = True
     assert "did send" in str(_call(agent, mode, "mail", {"action": "send", "to": "a"}))
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_a_decorated_method_given_alone_asks(mode):
+    mail, backend = DecoratedMailTool(), Backend()
+    agent = _agent([mail.send_mail, mail.list_mail], backend)
+    assert "did list" in str(_call(agent, mode, "list_mail", {}))
+    assert not backend.requests
+    assert _call(agent, mode, "send_mail", {"to": "a"})["approval_denied"] and mail.ran == ["list"]
+    assert [r.risk_level for r in backend.requests] == ["high"]
+    backend.approved = True
+    assert "did send" in str(_call(agent, mode, "send_mail", {"to": "a"}))
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])
