@@ -16,8 +16,8 @@ repository = "https://github.com/MervinPraison/PraisonAI"
 homepage = "https://docs.praison.ai"
 
 [workspace.dependencies]
-# Core async runtime
-tokio = { version = "1.49", features = ["full"] }
+# Core async runtime (per-crate minimal features)
+tokio = { version = "1.49", default-features = false }
 async-trait = "0.1"
 futures = "0.3"
 
