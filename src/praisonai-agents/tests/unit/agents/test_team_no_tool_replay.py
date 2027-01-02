@@ -67,6 +67,9 @@ def scripted_agent(name, *turns):
             _exit_turn(agent, turn)
 
     async def achat(*args, **kwargs):
+        # A model request always suspends, so the tasks of a parallel batch have
+        # all started before the first of them can fail. A fast tool alone may not.
+        await asyncio.sleep(0)
         runs, outcome = next_turn()
         turn = _enter_turn(agent, None)
         try:
