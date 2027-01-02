@@ -3447,6 +3447,30 @@ class ChatMixin:
             return None
         return self.fallback_models[fallback_index]
 
+    def _resolve_switched_llm_params(self, target_model, params=None):
+        """Build init params for switching or falling back to ``target_model``.
+
+        Non-credential options (metrics, max_iter, retries, ...) are preserved.
+        Connection settings (``base_url``, ``api_key``, ``auth``) are inherited
+        only when ``target_model`` shares the primary model's provider prefix,
+        preventing cross-provider credential leakage.
+        """
+        resolved = dict(params or getattr(self, '_llm_init_params', None) or {})
+        primary = str(resolved.get('model') or getattr(self, 'llm', '') or '')
+        target = str(target_model or '')
+        # Bare names (no "provider/" prefix) share the configured server.
+        prefix = lambda name: name.split('/', 1)[0] if '/' in name else ''
+        if prefix(primary) != prefix(target):
+            for key in ('base_url', 'api_key', 'auth'):
+                resolved.pop(key, None)
+        else:
+            if 'base_url' not in resolved and getattr(self, '_openai_base_url', None) is not None:
+                resolved['base_url'] = self._openai_base_url
+            if 'api_key' not in resolved and getattr(self, '_openai_api_key', None) is not None:
+                resolved['api_key'] = self._openai_api_key
+        resolved['model'] = target_model
+        return resolved
+
     def _build_fallback_dispatcher(self, model):
         """Build a throwaway dispatcher bound to a fallback ``model``.
 
@@ -3462,6 +3486,13 @@ class ChatMixin:
         from ..llm import create_llm_dispatcher
         if self._using_custom_llm and hasattr(self, 'llm_instance'):
             return None
+        if isinstance(model, str) and "/" in model:
+            from ..llm.provider_registry import resolve_adapted_llm_provider
+            adapted = resolve_adapted_llm_provider(
+                model, self._resolve_switched_llm_params(model)
+            )
+            if adapted is not None:
+                return create_llm_dispatcher(llm_instance=adapted, model=model)
         if not hasattr(self, '_openai_client') or self._openai_client is None:
             from ..llm import get_openai_client
             self._openai_client = get_openai_client(api_key=getattr(self, 'api_key', None))
@@ -3478,14 +3509,7 @@ class ChatMixin:
         """
         if not isinstance(model, str):
             return model
-        params = dict(params or getattr(self, '_llm_init_params', None) or {})
-        primary = str(params.get('model') or self.llm or '')
-        # Bare names (no "provider/" prefix) share the configured server.
-        prefix = lambda name: name.split('/', 1)[0] if '/' in name else ''
-        if prefix(primary) != prefix(model):
-            for key in ('base_url', 'api_key', 'auth'):
-                params.pop(key, None)
-        params['model'] = model
+        params = self._resolve_switched_llm_params(model, params)
         if '/' in model:
             from ..llm.provider_registry import resolve_adapted_llm_provider
             adapted = resolve_adapted_llm_provider(model, params)
