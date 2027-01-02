@@ -166,9 +166,8 @@ class TestLangextractSink:
         assert mock_lx.data.Extraction.call_count == 4
 
     @patch('praisonai.observability.langextract.webbrowser.open')
-    def test_render_with_mock_langextract(self, mock_browser, sample_events):
+    def test_render_with_mock_langextract(self, mock_browser, sample_events, monkeypatch):
         """Test rendering with mocked langextract."""
-        import sys
         from praisonai.observability import LangextractSink, LangextractSinkConfig
         
         # Mock langextract module
@@ -195,8 +194,8 @@ class TestLangextractSink:
                 sink.emit(event)
             
             # Mock the langextract import directly
-            with patch.dict(sys.modules, {"langextract": mock_lx}):
-                sink.close()
+            monkeypatch.setitem(sys.modules, "langextract", mock_lx)
+            sink.close()
             
             # Verify HTML file was written
             assert output_path.exists()
@@ -206,7 +205,7 @@ class TestLangextractSink:
             # Verify browser was opened
             mock_browser.assert_called_once()
 
-    def test_close_idempotent(self, sample_events):
+    def test_close_idempotent(self, sample_events, monkeypatch):
         """Test that close() can be called multiple times safely."""
         from praisonai.observability import LangextractSink, LangextractSinkConfig
 
@@ -218,19 +217,19 @@ class TestLangextractSink:
 
             # Mock langextract to avoid import error
             mock_lx = Mock()
-            with patch.dict("sys.modules", {"langextract": mock_lx}):
-                mock_lx.data.AnnotatedDocument = Mock()
-                mock_lx.data.Extraction = Mock()
-                mock_lx.io.save_annotated_documents = Mock()
-                mock_lx.visualize = Mock(return_value=Mock(data="<html></html>"))
+            monkeypatch.setitem(sys.modules, "langextract", mock_lx)
+            mock_lx.data.AnnotatedDocument = Mock()
+            mock_lx.data.Extraction = Mock()
+            mock_lx.io.save_annotated_documents = Mock()
+            mock_lx.visualize = Mock(return_value=Mock(data="<html></html>"))
 
-                # First close should work
-                sink.close()
-                assert sink._closed is True
+            # First close should work
+            sink.close()
+            assert sink._closed is True
 
-                # Second close should be no-op
-                sink.close()
-                assert sink._closed is True
+            # Second close should be no-op
+            sink.close()
+            assert sink._closed is True
 
     def test_flush_no_op(self):
         """Test that flush() is a no-op."""
@@ -269,34 +268,40 @@ class TestLangextractCLI:
         commands = {cmd.name for cmd in command_objects}
         assert command in commands
 
-    def test_view_command_missing_file(self):
+    def test_view_command_missing_file(self, monkeypatch):
         """Test view command with missing JSONL file."""
-        # First mock the imports to avoid ImportError
-        mock_lx = Mock()
-        with patch.dict("sys.modules", {"langextract": mock_lx}):
-            from praisonai.cli.commands.langextract import view
-            import typer
-            
-            with pytest.raises(typer.Exit):
-                view(Path("/nonexistent/file.jsonl"))
+        # First mock the imports to avoid ImportError. Not ``patch.dict``: on
+        # exit it also drops every module that was first imported inside it.
+        monkeypatch.setitem(sys.modules, "langextract", Mock())
+        from praisonai.cli.commands.langextract import view
+        import typer
 
-    def test_render_command_missing_yaml(self):
+        with pytest.raises(typer.Exit):
+            view(Path("/nonexistent/file.jsonl"))
+
+    def test_render_command_missing_yaml(self, monkeypatch):
         """Test render command with missing YAML file."""
-        # First mock the imports to avoid ImportError
-        mock_lx = Mock()
-        mock_observability = Mock()
-        mock_praisonai = Mock()
-        with patch.dict("sys.modules", {
-            "langextract": mock_lx,
-            "praisonai.observability": mock_observability,
-            "praisonai": mock_praisonai
-        }):
-            from praisonai.cli.commands.langextract import render
-            import typer
-            
-            with pytest.raises(typer.Exit):
-                render(Path("/nonexistent/workflow.yaml"))
+        # First mock the import to avoid ImportError
+        monkeypatch.setitem(sys.modules, "langextract", Mock())
+        from praisonai.cli.commands.langextract import render
+        import typer
 
+        with pytest.raises(typer.Exit):
+            render(Path("/nonexistent/workflow.yaml"))
+
+    @pytest.mark.parametrize("test", ["test_view_command_missing_file", "test_render_command_missing_yaml"])
+    def test_missing_file_tests_keep_imported_modules(self, test, monkeypatch):
+        """A module that one of these tests imports first stays in ``sys.modules``."""
+        from praisonai.cli import commands
+        from praisonai.cli.commands import langextract
+
+        name = langextract.__name__
+        monkeypatch.setattr(commands, "langextract", langextract)  # both put back afterwards
+        monkeypatch.delitem(sys.modules, name)
+
+        getattr(self, test)(monkeypatch)
+
+        assert name in sys.modules
 
     @pytest.mark.parametrize("answer, status, exit_code", [
         ("the result", None, 0),

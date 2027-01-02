@@ -146,16 +146,29 @@ class TestCallWithRetry:
         assert mock_func.call_count == 3
 
     def test_no_retry_on_non_rate_limit_error(self):
-        """Test that non-rate-limit errors are not retried"""
+        """An error that a second try cannot fix is raised at once."""
         from praisonaiagents.llm.llm import LLM
         llm = LLM(model="gpt-4o-mini")
-        
-        mock_func = Mock(side_effect=Exception("Connection error"))
-        
-        with pytest.raises(Exception, match="Connection error"):
+
+        mock_func = Mock(side_effect=Exception("model not found"))
+
+        with pytest.raises(Exception, match="model not found"):
             llm._call_with_retry(mock_func)
-        
+
         mock_func.assert_called_once()
+
+    def test_unclassified_error_is_retried_twice(self):
+        """An error of no known kind gets two more tries."""
+        from praisonaiagents.llm.llm import LLM
+        llm = LLM(model="gpt-4o-mini")
+
+        mock_func = Mock(side_effect=Exception("Connection error"))
+
+        with patch('time.sleep'):
+            with pytest.raises(Exception, match="Connection error"):
+                llm._call_with_retry(mock_func)
+
+        assert mock_func.call_count == 3
 
     def test_max_retries_exceeded(self):
         """Test that exception is raised after max retries"""
