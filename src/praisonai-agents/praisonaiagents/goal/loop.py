@@ -584,12 +584,14 @@ class GoalLoopMixin:
     def _ensure_goal_autonomy(self) -> None:
         """Enable an iterative autonomy loop for goal runs if not already on."""
         if not getattr(self, "autonomy_enabled", False):
+            prev_backend = getattr(self, "_approval_backend", None)
             self._init_autonomy({
                 "level": "full_auto",
                 "mode": "iterative",
                 # Re-initialising resets the hooks, so carry the existing ones.
                 "verification_hooks": getattr(self, "_verification_hooks", None),
             })
+            self._approval_backend = prev_backend
 
     async def run_goal_async(
         self,
