@@ -4,11 +4,21 @@ Schedule models for PraisonAI Agents.
 Lightweight dataclasses — no heavy dependencies.
 """
 
+import json
 import math
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional
+
+
+def turn_tool_limits() -> Optional[Dict[str, Any]]:
+    """Tool limits of the running chat turn, for a job that it makes or rewrites."""
+    # No turn is running unless the module was imported already.
+    execution = sys.modules.get("praisonaiagents.agent.tool_execution")
+    limits = getattr(execution, "turn_tool_limits", None)
+    return limits() if limits is not None else None
 
 
 def _coerce_optional_float(value: Any) -> Optional[float]:
@@ -458,6 +468,10 @@ class ScheduleJob:
                  supplies the activity. Default ``False`` (unchanged).
         idle_threshold_seconds: Minimum seconds since the last session
                  activity for ``idle_only``. ``None`` means 60s.
+        tool_policy: Tools that a run of the job may use: a dict of the plain lists
+                 ``allow_tools``, ``deny_tools`` and ``deny_substrings``. A job made in a chat turn that has only some of
+                 its agent's tools gets the limits of that turn by itself.
+                 ``None`` gives the job all tools of its agent.
     """
 
     name: str = ""
@@ -495,6 +509,7 @@ class ScheduleJob:
     idle_only: bool = False
     idle_threshold_seconds: Optional[float] = None
     session_id: Optional[str] = None
+    tool_policy: Optional[Dict[str, Any]] = field(default_factory=turn_tool_limits)
 
     def __post_init__(self) -> None:
         if self.session_id is not None:
@@ -508,6 +523,10 @@ class ScheduleJob:
             if value is None:
                 raise ValueError("idle_threshold_seconds must be finite and nonnegative")
             self.idle_threshold_seconds = value
+        try:
+            json.dumps(self.tool_policy)  # it is saved with the job
+        except TypeError:
+            raise ValueError("tool_policy must be a dict of lists of tool names") from None
 
     @property
     def execution_session_id(self) -> Optional[str]:
@@ -655,6 +674,8 @@ class ScheduleJob:
             d["idle_only"] = True
             if self.idle_threshold_seconds is not None:
                 d["idle_threshold_seconds"] = self.idle_threshold_seconds
+        if self.tool_policy is not None:
+            d["tool_policy"] = self.tool_policy
         # Atomic-claim lease metadata (set dynamically by stores that support
         # ``claim_due``). Persisted so a lease is visible across processes and
         # survives a restart; omitted when no lease is held.
@@ -734,6 +755,8 @@ class ScheduleJob:
             idle_only=str(d.get("idle_only", False)).strip().lower() == "true",
             # Malformed stored values fall back to the default so other jobs still load.
             idle_threshold_seconds=_idle_threshold(d.get("idle_threshold_seconds")),
+            # A saved job has its own limits, not those of the turn that reads it.
+            tool_policy=d.get("tool_policy"),
         )
         # Restore atomic-claim lease metadata if present (see ``to_dict``).
         job._lease_until = d.get("lease_until", 0.0) or 0.0

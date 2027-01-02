@@ -937,7 +937,7 @@ class BotOS:
         try:
             from praisonai_bot.scheduler.executor import ScheduledAgentExecutor
 
-            result = await ScheduledAgentExecutor._ask(agent, agent.chat, job.message, {})
+            result = await ScheduledAgentExecutor._ask(agent, agent.chat, job.message, {}, job)
         finally:
             if _restore_pin is not None:
                 _restore_pin()

@@ -40,6 +40,7 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import (
@@ -47,6 +48,7 @@ from typing import (
     AsyncIterator,
     Callable,
     Dict,
+    Iterator,
     List,
     Optional,
     Tuple,
@@ -67,6 +69,52 @@ logger = logging.getLogger(__name__)
 # Bound the delivered output so a chatty command cannot flood the channel or
 # disk. stdout is truncated to this many characters (with a marker) verbatim.
 _MAX_COMMAND_OUTPUT_CHARS = 8000
+
+
+@contextmanager
+def job_tool_limits(job: Any, agent: Any) -> Iterator[Dict[str, Any]]:
+    """Give *agent* only the tools of ``job.tool_policy`` in the block; yields arguments for its ``chat()``.
+
+    Runs on the thread of the chat, because it may start the sandbox of the agent.
+    """
+    raw = getattr(job, "tool_policy", None)
+    if raw is None:
+        yield {}
+        return
+    from praisonaiagents import Agent
+    from praisonaiagents.agent.tool_execution import route_tool_policy
+    from praisonaiagents.agent.tools_placement import ensure_tools_placed
+    from praisonaiagents.gateway.protocols import ToolPolicy
+
+    from ..bots._ingress import _AdmittedTurn
+    from ..bots._session import BotSessionManager
+
+    policy = getattr(_AdmittedTurn.from_dict({"tool_policy": raw}), "tool_policy", None)
+    if policy is None or policy.is_noop:  # unreadable limits allow no tool
+        logger.warning(
+            "Job '%s' runs without tools: its 'tool_policy' names none of allow_tools, deny_tools and "
+            "deny_substrings, or one is not a list of names. Remove the job and add it again.", job.id,
+        )
+        policy = ToolPolicy(allow_tools=set())
+    if isinstance(agent, Agent):
+        # chat() adds the sandbox and skill tools to the agent, not to a list it is given.
+        ensure_tools_placed(agent)
+        agent._ensure_skills_ready()
+    restore, noted = None, route_tool_policy.set((agent, policy))  # also for a job that this run makes
+    try:
+        if "tools" in inspect.signature(agent.chat).parameters:  # leaves other turns of the agent alone
+            tools = getattr(agent, "tools", None) or []
+            tools = list(tools) if isinstance(tools, (list, tuple, set, frozenset)) else [tools]
+            kept = policy.filter_tools(tools)
+            logger.info("Job '%s' runs with %d of %d tools (its 'tool_policy')", job.id, len(kept), len(tools))
+            yield {"tools": kept}
+        else:
+            restore = BotSessionManager._apply_tool_policy(agent, policy)
+            yield {}
+    finally:
+        if restore is not None:
+            restore()
+        route_tool_policy.reset(noted)
 
 
 @dataclass
@@ -423,6 +471,13 @@ class ScheduledAgentExecutor:
         # Checked after the empty-message guard (the message IS the prompt)
         # and before agent resolution, mirroring the ``command`` action.
         backend_id = str(getattr(job, "backend", "") or "").strip()
+        if backend_id and getattr(job, "tool_policy", None) is not None:
+            err = (
+                f"CLI backend {backend_id!r} cannot apply the job's tool limits ('tool_policy'). "
+                "Remove 'backend' so that an agent runs the job, or create it outside of a limited chat."
+            )
+            logger.warning("Skipping job '%s': %s", job.id, err)
+            return await self._fail_early(job, err, started)
         if backend_id:
             return await self._execute_backend(job, backend_id, message, started)
 
@@ -486,12 +541,19 @@ class ScheduledAgentExecutor:
         return {"job": job}
 
     @staticmethod
-    async def _ask(agent: Any, chat: Callable, message: str, chat_kwargs: Dict[str, Any]) -> Any:
-        """Return the answer of ``chat``, or raise if the model call failed or the turn was cut."""
+    async def _ask(agent: Any, chat: Callable, message: str, chat_kwargs: Dict[str, Any], job: Any = None) -> Any:
+        """Return the answer of ``chat``, or raise if the model call failed or the turn was cut.
+
+        The chat has the tools that the ``tool_policy`` of *job* leaves.
+        """
         from ..bots._turn_outcome import answer_or_raise, recorded_turn
 
+        def limited_chat():
+            with job_tool_limits(job, agent) as limits:
+                return chat(message, **chat_kwargs, **limits)
+
         with recorded_turn() as turns:
-            return answer_or_raise(turns, agent, await asyncio.to_thread(chat, message, **chat_kwargs))
+            return answer_or_raise(turns, agent, await asyncio.to_thread(limited_chat))
 
     async def _fail_early(self, job: "ScheduleJob", err: str, started: float) -> JobResult:
         """Record, audit and announce a job that failed before it could run."""
@@ -751,7 +813,7 @@ class ScheduledAgentExecutor:
                             agent,
                             should_commit=lambda reply: not is_intentional_silence_response(str(reply)),
                         )
-            result = await self._ask(agent, chat, message, chat_kwargs)
+            result = await self._ask(agent, chat, message, chat_kwargs, job)
             result_str = "" if result is None else str(result)
         except Exception as e:
             logger.warning("Job '%s' execution failed: %s", job.id, e)

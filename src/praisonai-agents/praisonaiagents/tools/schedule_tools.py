@@ -477,7 +477,10 @@ def schedule_update(
             job.last_run_at = None
             changed.append(f"schedule={schedule}")
         if message:
+            from ..scheduler.models import turn_tool_limits
             job.message = message
+            # The new text comes from this turn, so its limits hold too.
+            job.tool_policy = _both_limits(turn_tool_limits(), job.tool_policy)
             changed.append("message")
         if not changed:
             return f"Schedule '{name}' unchanged (nothing to update)."
@@ -490,6 +493,19 @@ def schedule_update(
         return f"Error updating schedule: {e}"
 
 # ── helpers ──────────────────────────────────────────────────────────────────
+
+def _both_limits(turn, own):
+    """``ScheduleJob.tool_policy`` for tools that pass the limits of *turn* and the job's *own*."""
+    if turn is None or own is None:
+        return turn if own is None else own
+    if not isinstance(own, dict):  # not readable: the job has no tools
+        return own
+    allow = [set(p["allow_tools"]) for p in (turn, own) if p.get("allow_tools") is not None]
+    return {
+        "allow_tools": sorted(set.intersection(*allow)) if allow else None,
+        **{key: sorted({*turn[key], *(own.get(key) or ())}) for key in ("deny_tools", "deny_substrings")},
+    }
+
 
 def _human_interval(seconds: int) -> str:
     """Convert seconds to a human-friendly string."""

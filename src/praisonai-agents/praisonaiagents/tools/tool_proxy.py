@@ -537,7 +537,7 @@ def _pump_bridge(process, allowed, registry, timeout, max_output_size, policy_ho
     import json
     import threading
 
-    from ..agent.tool_execution import _active_turn_cancel
+    from ..agent.tool_execution import _active_turn_cancel, keep_tool_limits
     from ..utils.turn_limit import run_deadline
     from .url_safety import keep_egress_policy
 
@@ -585,8 +585,8 @@ def _pump_bridge(process, allowed, registry, timeout, max_output_size, policy_ho
             logger.debug("Isolated code bridge stopped reading child output "
                          "early", exc_info=True)
 
-    # Tool calls run on this thread, under the caller's egress policy and turn limit.
-    driver = threading.Thread(target=keep_egress_policy(_drive), daemon=True)
+    # Tool calls run on this thread, under the caller's egress policy, tool limits and turn limit.
+    driver = threading.Thread(target=keep_tool_limits(keep_egress_policy(_drive)), daemon=True)
     driver.start()
     driver.join(timeout=timeout)
     if driver.is_alive():

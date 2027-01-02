@@ -489,13 +489,13 @@ class RouterAgent(Agent):
         return names_model(config) or bool((self._active_turn_state() or {}).get("configured"))
 
     @serial_turn
-    def chat(self, prompt: str, *args, **kwargs):
+    def chat(self, prompt: str, temperature: Optional[float] = None, tools: Optional[List[Any]] = None, *args, **kwargs):
         """Route to the best configured model for this turn, then run Agent.chat()."""
-        if self._model_is_given(args[9] if len(args) > 9 else kwargs.get("config")):
-            return super().chat(prompt, *args, **kwargs)
-        selected_model = self._route(prompt, args[1] if len(args) > 1 else kwargs.get("tools"))
+        if self._model_is_given(args[7] if len(args) > 7 else kwargs.get("config")):
+            return super().chat(prompt, temperature, tools, *args, **kwargs)
+        selected_model = self._route(prompt, tools)
         with self._turn_model(selected_model):
-            return super().chat(prompt, *args, **kwargs)
+            return super().chat(prompt, temperature, tools, *args, **kwargs)
 
     @serial_aturn
     async def achat(self, prompt: str, *args, **kwargs):

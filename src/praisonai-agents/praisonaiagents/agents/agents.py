@@ -623,6 +623,7 @@ def _build_execution_context(agents_instance, task_id, skip_memory_init=False):
         from ..agent.tools_placement import ensure_tools_placed
 
         ensure_tools_placed(executor_agent)
+    getattr(executor_agent, "_ensure_skills_ready", lambda: None)()  # adds the skill tools
 
     # Ensure tools are available from both task and agent (create copy to avoid mutation)
     tools = list(task.tools or [])
