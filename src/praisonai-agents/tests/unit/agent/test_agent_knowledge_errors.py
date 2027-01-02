@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
-import time
 from types import SimpleNamespace
 
 import pytest
 
 from praisonaiagents import Agent
+
+
+@pytest.fixture
+def retry_clock(monkeypatch):
+    """Deterministic monotonic clock for knowledge retry backoff."""
+    now = [1000.0]
+    monkeypatch.setattr(
+        "praisonaiagents.agent.agent.time",
+        SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0]),
+    )
+    return now
 
 
 @pytest.fixture
@@ -17,7 +27,9 @@ def isolated_cwd(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_missing_file_is_recorded_not_stored_as_content(isolated_cwd, monkeypatch):
+def test_missing_file_is_recorded_not_stored_as_content(
+    isolated_cwd, monkeypatch, retry_clock
+):
     import praisonaiagents.knowledge.indexing as indexing
 
     (isolated_cwd / "ok.md").write_text("Shipping takes 3 days.")
@@ -41,12 +53,14 @@ def test_missing_file_is_recorded_not_stored_as_content(isolated_cwd, monkeypatc
     assert "polcy.md" in agent._knowledge_errors
     assert "FileNotFoundError" in agent._knowledge_errors["polcy.md"]
     assert agent._knowledge_processed is False
-    assert agent._knowledge_retry_at > time.monotonic()
+    assert agent._knowledge_retry_at > retry_clock[0]
     result = agent._with_knowledge_errors(SimpleNamespace(metadata={"num_results": 1}))
     assert result.metadata["knowledge_errors"] == agent._knowledge_errors
 
 
-def test_missing_directory_path_is_reported_as_a_failure(isolated_cwd, monkeypatch):
+def test_missing_directory_path_is_reported_as_a_failure(
+    isolated_cwd, monkeypatch, retry_clock
+):
     import praisonaiagents.knowledge.indexing as indexing
 
     def fake_index_source(knowledge, source, scope, stored):
@@ -67,7 +81,9 @@ def test_missing_directory_path_is_reported_as_a_failure(isolated_cwd, monkeypat
     assert agent._knowledge_processed is False
 
 
-def test_transient_store_failure_is_retried_on_a_later_turn(isolated_cwd, monkeypatch):
+def test_transient_store_failure_is_retried_on_a_later_turn(
+    isolated_cwd, monkeypatch, retry_clock
+):
     import praisonaiagents.knowledge.indexing as indexing
 
     (isolated_cwd / "policy.md").write_text("Refund window is 14 days.")
@@ -84,20 +100,21 @@ def test_transient_store_failure_is_retried_on_a_later_turn(isolated_cwd, monkey
         name="s", instructions="Answer from the documents.",
         model="gpt-4o-mini", knowledge=["policy.md"],
     )
-    monkeypatch.setattr(Agent, "_KNOWLEDGE_RETRY_SECONDS", 0.01)
 
     agent._ensure_knowledge_processed()
     assert "policy.md" in agent._knowledge_errors
     assert agent._knowledge_processed is False
 
-    time.sleep(0.02)
+    retry_clock[0] += 6.0
     agent._ensure_knowledge_processed()
     assert calls == ["policy.md", "policy.md"]
     assert agent._knowledge_errors == {}
     assert agent._knowledge_processed is True
 
 
-def test_add_knowledge_context_reports_unloaded(isolated_cwd, monkeypatch):
+def test_add_knowledge_context_reports_unloaded(
+    isolated_cwd, monkeypatch, retry_clock
+):
     import praisonaiagents.knowledge.indexing as indexing
 
     def fake_index_source(knowledge, source, scope, stored):
@@ -122,7 +139,9 @@ def test_add_knowledge_context_reports_unloaded(isolated_cwd, monkeypatch):
     assert "Say so if the answer depends on them.]" in prompt
 
 
-def test_url_source_keeps_existing_warning_behavior(isolated_cwd, monkeypatch):
+def test_url_source_keeps_existing_warning_behavior(
+    isolated_cwd, monkeypatch, retry_clock
+):
     import praisonaiagents.knowledge.indexing as indexing
 
     monkeypatch.setattr(
@@ -140,7 +159,9 @@ def test_url_source_keeps_existing_warning_behavior(isolated_cwd, monkeypatch):
     assert agent._knowledge_processed is True
 
 
-def test_non_string_sources_are_bounded_and_hashable(isolated_cwd, monkeypatch):
+def test_non_string_sources_are_bounded_and_hashable(
+    isolated_cwd, monkeypatch, retry_clock
+):
     import praisonaiagents.knowledge.indexing as indexing
 
     monkeypatch.setattr(indexing, "index_source", lambda *a, **k: None)
@@ -164,7 +185,9 @@ def test_non_string_sources_are_bounded_and_hashable(isolated_cwd, monkeypatch):
     assert "Relevant text" in prompt
 
 
-def test_huge_raw_text_failure_does_not_inflate_prompt(isolated_cwd, monkeypatch):
+def test_huge_raw_text_failure_does_not_inflate_prompt(
+    isolated_cwd, monkeypatch, retry_clock
+):
     import praisonaiagents.knowledge.indexing as indexing
 
     def fake_index_source(knowledge, source, scope, stored):
@@ -190,7 +213,9 @@ def test_huge_raw_text_failure_does_not_inflate_prompt(isolated_cwd, monkeypatch
     assert huge not in prompt
 
 
-def test_indexer_internal_failure_is_reported_and_retried(isolated_cwd, monkeypatch):
+def test_indexer_internal_failure_is_reported_and_retried(
+    isolated_cwd, monkeypatch, retry_clock
+):
     import praisonaiagents.knowledge.indexing as indexing
 
     (isolated_cwd / "doc.md").write_text("Refund window is 14 days.")
@@ -208,19 +233,20 @@ def test_indexer_internal_failure_is_reported_and_retried(isolated_cwd, monkeypa
         name="s", instructions="Answer from the documents.",
         model="gpt-4o-mini", knowledge=["doc.md"],
     )
-    monkeypatch.setattr(Agent, "_KNOWLEDGE_RETRY_SECONDS", 0.01)
 
     agent._ensure_knowledge_processed()
     assert agent._knowledge_errors["doc.md"] == "IngestionError: Ingestion failed"
     assert agent._knowledge_processed is False
 
-    time.sleep(0.02)
+    retry_clock[0] += 6.0
     agent._ensure_knowledge_processed()
     assert agent._knowledge_errors == {}
     assert agent._knowledge_processed is True
 
 
-def test_retry_does_not_duplicate_successful_sources(isolated_cwd, monkeypatch):
+def test_retry_does_not_duplicate_successful_sources(
+    isolated_cwd, monkeypatch, retry_clock
+):
     import praisonaiagents.knowledge.indexing as indexing
 
     (isolated_cwd / "ok.md").write_text("Shipping takes 3 days.")
@@ -237,16 +263,17 @@ def test_retry_does_not_duplicate_successful_sources(isolated_cwd, monkeypatch):
         name="s", instructions="Answer from the documents.",
         model="gpt-4o-mini", knowledge=["ok.md", "missing.md"],
     )
-    monkeypatch.setattr(Agent, "_KNOWLEDGE_RETRY_SECONDS", 0.01)
 
     agent._ensure_knowledge_processed()
     assert calls == ["ok.md"]
-    time.sleep(0.02)
+    retry_clock[0] += 6.0
     agent._ensure_knowledge_processed()
     assert calls == ["ok.md"]  # only the failed source is retried, via stored/completed
 
 
-def test_chat_with_context_notice(isolated_cwd, monkeypatch):
+def test_chat_with_context_notice(
+    isolated_cwd, monkeypatch, retry_clock
+):
     from praisonaiagents.rag import ContextPack
 
     agent = Agent(name="s", instructions="Answer.", model="gpt-4o-mini")
@@ -272,7 +299,9 @@ def test_chat_with_context_notice(isolated_cwd, monkeypatch):
     assert "Say so if the answer depends on them.]" in captured["text"]
 
 
-def test_duplicate_failed_source_is_not_marked_complete(isolated_cwd, monkeypatch):
+def test_duplicate_failed_source_is_not_marked_complete(
+    isolated_cwd, monkeypatch, retry_clock
+):
     import praisonaiagents.knowledge.indexing as indexing
 
     (isolated_cwd / "doc.md").write_text("Refund window is 14 days.")
@@ -290,20 +319,21 @@ def test_duplicate_failed_source_is_not_marked_complete(isolated_cwd, monkeypatc
         name="s", instructions="Answer from the documents.",
         model="gpt-4o-mini", knowledge=["doc.md", "doc.md"],
     )
-    monkeypatch.setattr(Agent, "_KNOWLEDGE_RETRY_SECONDS", 0.01)
 
     agent._ensure_knowledge_processed()
     assert calls == ["doc.md"]  # processed once per attempt
     assert "doc.md" in agent._knowledge_errors
     assert agent._knowledge_processed is False
 
-    time.sleep(0.02)
+    retry_clock[0] += 6.0
     agent._ensure_knowledge_processed()
     assert agent._knowledge_errors == {}
     assert agent._knowledge_processed is True
 
 
-def test_source_identity_preserves_distinct_filenames(isolated_cwd, monkeypatch):
+def test_source_identity_preserves_distinct_filenames(
+    isolated_cwd, monkeypatch, retry_clock
+):
     import praisonaiagents.knowledge.indexing as indexing
 
     (isolated_cwd / "doc.md").write_text("First document.")
@@ -327,7 +357,9 @@ def test_source_identity_preserves_distinct_filenames(isolated_cwd, monkeypatch)
     assert agent._knowledge_processed is True
 
 
-def test_auto_rag_retrieve_reports_errors(isolated_cwd, monkeypatch):
+def test_auto_rag_retrieve_reports_errors(
+    isolated_cwd, monkeypatch, retry_clock
+):
     import praisonaiagents.knowledge.indexing as indexing
     from praisonaiagents.agents.auto_rag_agent import AutoRagAgent
     from praisonaiagents.rag import ContextPack
@@ -343,7 +375,6 @@ def test_auto_rag_retrieve_reports_errors(isolated_cwd, monkeypatch):
         return None
 
     monkeypatch.setattr(indexing, "index_source", fake_index_source)
-    monkeypatch.setattr(Agent, "_KNOWLEDGE_RETRY_SECONDS", 0.01)
     agent = Agent(
         name="s", instructions="Answer from the documents.",
         model="gpt-4o-mini", knowledge=["doc.md"],
@@ -358,7 +389,7 @@ def test_auto_rag_retrieve_reports_errors(isolated_cwd, monkeypatch):
     assert "doc.md" in (pack.metadata or {}).get("knowledge_errors", {})
     assert agent._knowledge_processed is False
 
-    time.sleep(0.02)
+    retry_clock[0] += 6.0
     pack = auto._retrieve()
     assert not (pack.metadata or {}).get("knowledge_errors")
     assert agent._knowledge_processed is True
@@ -372,3 +403,61 @@ def test_stub_agent_without_knowledge_errors_helper_still_queries(isolated_cwd):
 
     result = _attach_knowledge_errors(StubAgent(), {"num_results": 1})
     assert result == {"num_results": 1}
+
+
+def test_query_snapshot_preserves_errors_on_retry(isolated_cwd, monkeypatch):
+    agent = Agent(
+        name="s", instructions="Answer from the documents.",
+        model="gpt-4o-mini", knowledge=["missing.md"],
+    )
+
+    class StubResult:
+        answer = "answer"
+        citations = []
+        metadata = {}
+
+    def fake_query(question, **kwargs):
+        # A concurrent retry clears the live error state while generation runs.
+        agent._knowledge_errors = {}
+        agent._knowledge_processed = True
+        return StubResult()
+
+    agent._ensure_knowledge_processed()
+    assert "missing.md" in agent._knowledge_errors
+    rag = SimpleNamespace(query=fake_query)
+    monkeypatch.setattr(Agent, "rag", property(lambda self: rag))
+    result = agent.query("question")
+    assert "missing.md" in result.metadata["knowledge_errors"]
+
+
+def test_surrogate_path_label_is_hashable(isolated_cwd):
+    path = "a" * 130 + "/bad-\udcff.md"
+    label = Agent._knowledge_source_label(path)
+    assert label.startswith("raw text (")
+    assert len(label) == len("raw text (12345678)")
+
+
+def test_unreadable_file_in_directory_is_reported(isolated_cwd, monkeypatch):
+    import praisonaiagents.knowledge.indexing as indexing
+
+    folder = isolated_cwd / "docs"
+    folder.mkdir()
+    (folder / "ok.md").write_text("Shipping takes 3 days.")
+    (folder / "bad.md").write_text("Refund window is 14 days.")
+    def failing_hash(knowledge, path, *args, **kwargs):
+        if path.endswith("bad.md"):
+            raise OSError("Permission denied")
+        return real_hash(knowledge, path, *args, **kwargs)
+
+    real_hash = indexing._source_hash
+    monkeypatch.setattr(indexing, "_source_hash", failing_hash)
+
+    def fake_index_one(knowledge, source, scope, stored, **kwargs):
+        if source.endswith("bad.md"):
+            raise OSError("Permission denied")
+        return True, [], []
+
+    monkeypatch.setattr(indexing, "_index_one", fake_index_one)
+    from praisonaiagents.knowledge import Knowledge
+    failure = indexing.index_source(Knowledge(), str(folder), {}, {})
+    assert failure and "1 file(s) failed to ingest" in failure

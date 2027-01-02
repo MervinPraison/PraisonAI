@@ -524,9 +524,15 @@ _COMPLETION_PATTERNS = (
 _LOCAL_ENDPOINT_DEFAULT_MODEL_WARNED = False
 
 
-def _attach_knowledge_errors(agent: Any, result: Any) -> Any:
-    """Attach ingestion failures to a retrieval result when any occurred."""
-    errors = getattr(agent, "_knowledge_errors", None)
+def _attach_knowledge_errors(agent: Any, result: Any, errors: Any = None) -> Any:
+    """Attach ingestion failures to a retrieval result when any occurred.
+
+    Callers whose retrieval also generates a response pass a snapshot taken
+    before generation, so a concurrent ingestion retry cannot clear the
+    failures that were missing from the context.
+    """
+    if errors is None:
+        errors = getattr(agent, "_knowledge_errors", None)
     if (
         result is not None
         and errors
@@ -6375,8 +6381,8 @@ Your Role: {self.role}
             raise ImportError("RAG module not available. Install with: pip install 'praisonaiagents[knowledge]'")
         
         kwargs = _knowledge_call(self, kwargs)
-        
-        return _attach_knowledge_errors(self, rag.query(question, **kwargs))
+        errors = dict(self._knowledge_errors)
+        return _attach_knowledge_errors(self, rag.query(question, **kwargs), errors)
     
     def rag_query(self, question: str, **kwargs) -> "RAGResult":
         """
@@ -6411,8 +6417,8 @@ Your Role: {self.role}
         
         # Pass agent context
         kwargs = _knowledge_call(self, kwargs)
-        
-        return _attach_knowledge_errors(self, rag.query(question, **kwargs))
+        errors = dict(self._knowledge_errors)
+        return _attach_knowledge_errors(self, rag.query(question, **kwargs), errors)
     
     def chat_with_context(
         self,
@@ -6485,7 +6491,7 @@ Your Role: {self.role}
         text = source if isinstance(source, str) else repr(source)
         if isinstance(source, str) and len(text) <= 120 and "\n" not in text:
             return text  # Keep whitespace: "doc.md" and " doc.md" are distinct.
-        digest = hashlib.sha256(text.encode()).hexdigest()[:8]
+        digest = hashlib.sha256(text.encode(errors="surrogatepass")).hexdigest()[:8]
         kind = "raw text" if isinstance(source, str) else type(source).__name__
         return f"{kind} ({digest})"
 

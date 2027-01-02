@@ -966,6 +966,7 @@ def index_source(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dic
         logger.warning("No supported files found in directory: %s%s", root,
                        f" (its ignore files name all {len(left_out)})" if left_out else "")
     failed_hashes: Set[str] = set()
+    failed_paths: List[str] = []
     preserved_hashes: Set[str] = set()
     added_ids: Set[str] = set()
     touched_ids: Set[str] = set()
@@ -1001,6 +1002,7 @@ def index_source(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dic
         added_ids.update(path_added)
         touched_ids.update(path_touched)
         if not ok:
+            failed_paths.append(path)
             try:
                 failed_hashes.add(_source_hash(knowledge, path, True, _source_id(path)))
             except OSError as hash_err:
@@ -1028,8 +1030,8 @@ def index_source(knowledge: Any, source: str, scope: Dict[str, Any], stored: Dic
         kept = _delete_kept(knowledge, to_delete)
         if state is not None:
             state.set_record(source_id, entries=kept, stale_ids=[])
-    if failed_hashes:
-        return f"{len(failed_hashes)} file(s) failed to ingest in {source}"
+    if failed_paths:
+        return f"{len(failed_paths)} file(s) failed to ingest in {source}"
     return None
 
 
