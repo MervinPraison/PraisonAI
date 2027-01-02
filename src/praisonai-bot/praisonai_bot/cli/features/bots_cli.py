@@ -379,34 +379,24 @@ class BotHandler:
             capabilities.streaming_config = StreamingConfig.from_dict(streaming.model_dump())
 
         # Start bot based on platform
+        common: Dict[str, Any] = dict(
+            token=token or None,
+            agent_file=None,
+            capabilities=capabilities,
+            agent_config_dict=agent_config_dict,
+        )
         if platform == "telegram":
-            self.start_telegram(
-                token=token or None,
-                agent_file=None,
-                capabilities=capabilities,
-                agent_config_dict=agent_config_dict,
-            )
+            self.start_telegram(**common)
         elif platform == "discord":
-            self.start_discord(
-                token=token or None,
-                agent_file=None,
-                capabilities=capabilities,
-                agent_config_dict=agent_config_dict,
-            )
+            self.start_discord(**common)
         elif platform == "slack":
-            self.start_slack(
-                token=token or None,
-                app_token=app_token or None,
-                agent_file=None,
-                capabilities=capabilities,
-                agent_config_dict=agent_config_dict,
-            )
+            self.start_slack(**common, app_token=app_token or None)
         elif platform == "whatsapp":
             only = whatsapp_filter(dict(channel))
             only["allowed_numbers"] = [
                 *(only["allowed_numbers"] or []), *user_ids(dict(channel))] or None
             self.start_whatsapp(
-                token=token or None,
+                **common,
                 phone_number_id=channel.phone_number_id or None,
                 verify_token=channel.verify_token or None,
                 # Issue #5146: the shared ``webhook_port`` default is now None
@@ -414,9 +404,6 @@ class BotHandler:
                 # path always binds its own server, so keep the historical 8080
                 # default when unset — preserving prior CLI behaviour.
                 webhook_port=channel.webhook_port or 8080,
-                agent_file=None,
-                capabilities=capabilities,
-                agent_config_dict=agent_config_dict,
                 mode=channel.whatsapp_mode if hasattr(channel, 'whatsapp_mode') and channel.whatsapp_mode else "cloud",
                 creds_dir=channel.creds_dir if hasattr(channel, 'creds_dir') else None,
                 graph_api_version=getattr(channel, "graph_api_version", None),
@@ -424,10 +411,7 @@ class BotHandler:
             )
         elif platform == "email":
             self.start_email(
-                token=token or None,
-                agent_file=None,
-                capabilities=capabilities,
-                agent_config_dict=agent_config_dict,
+                **common,
                 email_address=channel.email_address or "",
                 imap_server=channel.imap_server or "",
                 smtp_server=channel.smtp_server or "",
@@ -435,10 +419,7 @@ class BotHandler:
             )
         elif platform == "agentmail":
             self.start_agentmail(
-                token=token or None,
-                agent_file=None,
-                capabilities=capabilities,
-                agent_config_dict=agent_config_dict,
+                **common,
                 inbox_id=channel.inbox_id or "",
                 domain=channel.domain or "",
             )
