@@ -290,7 +290,9 @@ it('names the settings that need a restart, without a value, and applies the res
     last_result: 'failed', changed_paths: ['agents.helper.instructions', 'agents.other'],
     error: 'Restart the gateway to use the new gateway.auth_scopes, gateway.auth_token, gateway.port.',
   });
-  expect(JSON.stringify([status, gateway.health()])).not.toMatch(/ops-token|shared-token|7777/);
+  // Without the times: one of them can hold 7777 by chance.
+  const said = JSON.stringify([status, gateway.health()], (key, value) => (key === 'last_at' || key === 'uptime' ? undefined : value));
+  expect(said).not.toMatch(/ops-token|shared-token|7777/);
 });
 
 it('sees what acts through another part: a secret file, an access group, the default model', async () => {
