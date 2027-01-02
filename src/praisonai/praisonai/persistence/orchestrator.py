@@ -21,7 +21,7 @@ import uuid
 import inspect
 from collections import OrderedDict
 from copy import deepcopy
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from .conversation.base import ConversationStore, ConversationSession, ConversationMessage
 from .knowledge.base import KnowledgeStore, KnowledgeDocument
@@ -182,6 +182,61 @@ class PersistenceOrchestrator:
             self._session_cache.clear()
     
     # =========================================================================
+    # Steps shared by the sync and async hooks
+    # =========================================================================
+    
+    def _remember(self, session_id: str, session: ConversationSession, event: str) -> None:
+        """Log ``event``, then make ``session`` the current and cached one."""
+        logger.info(f"{event}: {session_id}")
+        self._current_session = session
+        self._cache_put(session)
+    
+    @staticmethod
+    def _session_factory(
+        agent: Any, session_id: str, user_id: Optional[str]
+    ) -> Tuple[List[ConversationSession], Callable[[], ConversationSession]]:
+        """Return ``(created, build)``. ``build`` adds the session it makes to ``created``.
+
+        The resume path never calls ``build``, so it never touches the agent. The
+        instance that is stored is also the one that is cached.
+        """
+        created: List[ConversationSession] = []
+
+        def build() -> ConversationSession:
+            agent_id = getattr(agent, "name", None) or getattr(agent, "agent_id", None)
+            new_session = ConversationSession(
+                session_id=session_id,
+                user_id=user_id,
+                agent_id=agent_id,
+                name=f"Session {session_id[:8]}",
+                metadata={"agent_type": type(agent).__name__},
+            )
+            created.append(new_session)
+            return new_session
+
+        return created, build
+    
+    @staticmethod
+    def _new_message(
+        session_id: str,
+        role: str,
+        content: str,
+        tool_calls: Optional[List[Dict]],
+        tool_call_id: Optional[str],
+        metadata: Optional[Dict[str, Any]],
+    ) -> ConversationMessage:
+        """Build a message with a fresh id."""
+        return ConversationMessage(
+            id=str(uuid.uuid4()),
+            session_id=session_id,
+            role=role,
+            content=content,
+            tool_calls=tool_calls,
+            tool_call_id=tool_call_id,
+            metadata=metadata,
+        )
+    
+    # =========================================================================
     # Agent Lifecycle Hooks
     # =========================================================================
     
@@ -219,43 +274,20 @@ class PersistenceOrchestrator:
             session = self._sync(self.conversation.get_session(session_id))
 
         if session:
-            logger.info(f"Resuming session: {session_id}")
-            self._current_session = session
-            self._cache_put(session)
+            self._remember(session_id, session, "Resuming session")
 
-        # Build the new session lazily inside the factory so the resume path
-        # never touches the agent's identity or constructs a discarded object.
-        # The factory captures the exact instance the helper persists so the
-        # same object (identical timestamps/identity) is cached below.
-        created: List[ConversationSession] = []
-
-        def _build_session() -> ConversationSession:
-            agent_id = getattr(agent, "name", None) or getattr(agent, "agent_id", None)
-            new_session = ConversationSession(
-                session_id=session_id,
-                user_id=user_id,
-                agent_id=agent_id,
-                name=f"Session {session_id[:8]}",
-                metadata={"agent_type": type(agent).__name__},
-            )
-            created.append(new_session)
-            return new_session
-
+        created, build = self._session_factory(agent, session_id, user_id)
         messages = resume_or_create_session(
             self.conversation,
             session,
             session_id,
-            build_session=_build_session,
+            build_session=build,
             get_messages=lambda: self._sync(self.conversation.get_messages(session_id)),
             create_session=lambda s: self._sync(self.conversation.create_session(s)),
         )
 
         if messages is None:
-            # New session was created inside the helper; capture and cache it.
-            new_session = created[0]
-            logger.info(f"Created new session: {session_id}")
-            self._current_session = new_session
-            self._cache_put(new_session)
+            self._remember(session_id, created[0], "Created new session")
             return []
 
         return messages
@@ -286,15 +318,7 @@ class PersistenceOrchestrator:
         if not self.conversation:
             return None
         
-        message = ConversationMessage(
-            id=str(uuid.uuid4()),
-            session_id=session_id,
-            role=role,
-            content=content,
-            tool_calls=tool_calls,
-            tool_call_id=tool_call_id,
-            metadata=metadata,
-        )
+        message = self._new_message(session_id, role, content, tool_calls, tool_call_id, metadata)
         
         # Delegate the store write to the single-owner adapter dispatch so the
         # sync/async-store handling is not duplicated here.
@@ -373,49 +397,34 @@ class PersistenceOrchestrator:
         dispatch = self._adapter()._dispatch_async
         store = self.conversation
 
+        async def call(sync_name: str, async_name: str, *args: Any) -> Any:
+            result = await dispatch(store, sync_name, async_name, *args)
+            # The dispatcher does not see a plain method that returns a coroutine
+            # (a decorator can make one) as async, so its result is awaited here.
+            if inspect.isawaitable(result):
+                result = await result
+            return result
+
         # Try to load existing session
         session = None
         if resume:
-            session = await dispatch(store, "get_session", "async_get_session", session_id)
+            session = await call("get_session", "async_get_session", session_id)
 
         if session:
-            logger.info(f"Resuming session: {session_id}")
-            self._current_session = session
-            self._cache_put(session)
+            self._remember(session_id, session, "Resuming session")
 
-        # Build the new session lazily inside the factory so the resume path
-        # never touches the agent's identity or constructs a discarded object.
-        # The factory captures the exact instance the helper persists so the
-        # same object (identical timestamps/identity) is cached below.
-        created: List[ConversationSession] = []
-
-        def _build_session() -> ConversationSession:
-            agent_id = getattr(agent, "name", None) or getattr(agent, "agent_id", None)
-            new_session = ConversationSession(
-                session_id=session_id,
-                user_id=user_id,
-                agent_id=agent_id,
-                name=f"Session {session_id[:8]}",
-                metadata={"agent_type": type(agent).__name__},
-            )
-            created.append(new_session)
-            return new_session
-
+        created, build = self._session_factory(agent, session_id, user_id)
         messages = await aresume_or_create_session(
             store,
             session,
             session_id,
-            build_session=_build_session,
-            create_session=lambda s: dispatch(store, "create_session", "async_create_session", s),
-            get_messages=lambda: dispatch(store, "get_messages", "async_get_messages", session_id),
+            build_session=build,
+            create_session=lambda s: call("create_session", "async_create_session", s),
+            get_messages=lambda: call("get_messages", "async_get_messages", session_id),
         )
 
         if messages is None:
-            # New session was created inside the helper; capture and cache it.
-            new_session = created[0]
-            logger.info(f"Created new session: {session_id}")
-            self._current_session = new_session
-            self._cache_put(new_session)
+            self._remember(session_id, created[0], "Created new session")
             return []
 
         return messages
@@ -446,15 +455,7 @@ class PersistenceOrchestrator:
         if not self.conversation:
             return None
         
-        message = ConversationMessage(
-            id=str(uuid.uuid4()),
-            session_id=session_id,
-            role=role,
-            content=content,
-            tool_calls=tool_calls,
-            tool_call_id=tool_call_id,
-            metadata=metadata,
-        )
+        message = self._new_message(session_id, role, content, tool_calls, tool_call_id, metadata)
         
         # Delegate the async store write to the single-owner adapter dispatch so
         # the async/sync-store branching is not duplicated here.
