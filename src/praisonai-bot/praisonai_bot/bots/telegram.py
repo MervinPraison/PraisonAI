@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import tempfile
 import time
+from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional, TYPE_CHECKING, Union
 
@@ -212,6 +214,11 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         self._delivery_sources = build_callback_store(
             "telegram", account_id=account_id, filename="delivery_sources.sqlite",
         )
+        # Who was asked by each card with reply buttons, so only they can answer.
+        self._question_cards = build_callback_store(
+            "telegram", account_id=account_id, filename="question_cards.sqlite",
+        )
+        self._tapped_answers: set[int] = set()  # update ids queued by a tap
         self._interactive_registry = create_registry(store=self._callback_store)
         self._register_interactive_handlers()
         # Telegram can omit the body of a replied-to message.
@@ -463,6 +470,64 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
             return f"Suggestion {action}"
 
         registry.register("sug", handle_suggestion_callback)
+
+        from praisonaiagents.bots import make_reply_handler
+        registry.register("reply", make_reply_handler(self._answer_question))
+
+    async def _send_question_card(self, update: Any, presentation: Any) -> None:
+        """Send the buttons of a turn and remember whose turn it was."""
+        asking = update.message
+        thread = getattr(asking, "message_thread_id", None)
+        topic = bool(thread and getattr(asking, "is_topic_message", False))
+        sent = await self.render_presentation(
+            str(asking.chat_id), presentation,
+            **({"thread_id": str(thread)} if topic else {}),
+        )
+        if sent and asking.from_user:
+            await asyncio.to_thread(
+                self._question_cards.put,
+                f"{asking.chat_id}:{sent}",
+                json.dumps([str(asking.from_user.id), thread, topic]),
+                expires_at=time.time() + 24 * 3600,
+            )
+
+    async def _answer_question(self, value: str, ctx: Any) -> str:
+        """Queue a tapped reply as the next message of the user who was asked."""
+        key = f"{ctx.chat_id}:{ctx.message_id}"
+        raw = await asyncio.to_thread(self._question_cards.get, key)
+        user_id, thread, topic = json.loads(raw) if raw else (None, None, False)
+        if user_id != ctx.user_id:
+            logger.debug("Reply tap ignored: this card did not ask this user")
+            return "ignored"
+        # One answer for each card.
+        await asyncio.to_thread(self._question_cards.put, key, raw, expires_at=0)
+
+        from telegram import Message, Update
+
+        query = ctx.platform_data["query"]
+        card = query.message
+        message = Message(
+            message_id=card.message_id,
+            date=datetime.now(timezone.utc),
+            chat=card.chat,
+            from_user=query.from_user,
+            # A tapped choice is an answer, also when it looks like a command.
+            text=f" {value}" if value.startswith("/") else value,
+            # The agent sees which question this answers.
+            reply_to_message=card if isinstance(card, Message) else None,
+            message_thread_id=thread,
+            is_topic_message=topic,
+        )
+        message.set_bot(self._application.bot)
+        update_id = ctx.platform_data["update"].update_id
+        self._tapped_answers.add(update_id)
+        # Queued like a typed message: same checks, route, turn order and answer.
+        await self._application.update_queue.put(Update(update_id, message=message))
+        try:
+            await query.edit_message_text(text=f"{card.text}\n\n✅ {value}")
+        except Exception as e:  # noqa: BLE001 — the answer is already queued
+            logger.debug("Could not close the question card: %s", e)
+        return "answered"
 
     async def _handle_approve_callback(self, ctx, cmd_args: str, query) -> Optional[str]:
         """Resolve a `/approve <approval_id> <decision>` button tap.
@@ -1084,9 +1149,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                             # ``presentation`` was popped right after chat() above.
                             try:
                                 if presentation is not None:
-                                    await self.render_presentation(
-                                        str(update.message.chat_id), presentation
-                                    )
+                                    await self._send_question_card(update, presentation)
                             except Exception as e:  # pragma: no cover — defensive
                                 logger.debug("presentation render skipped: %s", e)
 
@@ -1166,9 +1229,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                         # ``presentation`` was popped right after chat() above.
                         try:
                             if presentation is not None:
-                                await self.render_presentation(
-                                    str(update.message.chat_id), presentation
-                                )
+                                await self._send_question_card(update, presentation)
                         except Exception as e:  # pragma: no cover — defensive
                             logger.debug("presentation render skipped: %s", e)
                         self._unanswered.pop(id(update), None)
@@ -1307,9 +1368,7 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                         )
                         try:
                             if presentation is not None:
-                                await self.render_presentation(
-                                    str(update.message.chat_id), presentation
-                                )
+                                await self._send_question_card(update, presentation)
                         except Exception as e:  # pragma: no cover — defensive
                             logger.debug("presentation render skipped: %s", e)
                         self._unanswered.pop(id(update), None)
@@ -2834,6 +2893,8 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
         self,
         target: str,
         presentation: "MessagePresentation",
+        *,
+        thread_id: Optional[str] = None,
     ) -> Optional[str]:
         """Render a portable presentation as a Telegram inline keyboard.
 
@@ -2869,6 +2930,8 @@ class TelegramBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, M
                 "chat_id": int(target),
                 "text": rendered.get("text") or "\u200b",
             }
+            if thread_id:
+                send_kwargs["message_thread_id"] = int(thread_id)
             reply_markup = rendered.get("reply_markup")
             inline_keyboard = (reply_markup or {}).get("inline_keyboard")
             if inline_keyboard:
@@ -3135,7 +3198,11 @@ async def process_inbound_telegram_message(
             bot.config,
             chat_type=message.channel.channel_type,
             mention=mention,
-            is_command=message.message_type == MessageType.COMMAND,
+            # The bot asked for a tapped answer, so every group policy takes it.
+            is_command=(
+                message.message_type == MessageType.COMMAND
+                or update.update_id in getattr(bot, "_tapped_answers", ())
+            ),
         )
         if not admission.admit:
             # Issue #3380: under ``observe`` an unmentioned group message is
