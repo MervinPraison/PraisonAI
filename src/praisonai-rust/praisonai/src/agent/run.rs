@@ -795,20 +795,59 @@ impl Engine {
             return tokio::spawn(async move {
                 let entries: Vec<SessionMessage> =
                     turn.iter().map(SessionMessage::from).collect();
-                memory.store_turn(turn).await?;
+                let mut previous: Option<(bool, Vec<SessionMessage>, Option<String>, String)> = None;
                 if !entries.is_empty() {
-                    tokio::task::spawn_blocking(move || {
-                        store.update(&id, &mut |data| {
+                    let store_save = Arc::clone(&store);
+                    let id_save = id.clone();
+                    let name_save = name.clone();
+                    let entries_save = entries.clone();
+                    let prev = tokio::task::spawn_blocking(move || {
+                        let existed = store_save.exists(&id_save);
+                        let mut snapshot = None;
+                        store_save.update(&id_save, &mut |data| {
+                            snapshot = Some((
+                                existed,
+                                data.messages.clone(),
+                                data.agent_name.clone(),
+                                data.updated_at.clone(),
+                            ));
                             if data.agent_name.is_none() {
-                                data.agent_name = Some(name.clone());
+                                data.agent_name = Some(name_save.clone());
                             }
-                            for entry in &entries {
+                            for entry in &entries_save {
                                 data.add_message(entry.clone());
                             }
-                        })
+                        })?;
+                        Ok::<_, Error>(snapshot)
                     })
                     .await
                     .map_err(|e| Error::memory(format!("saving session failed: {e}")))??;
+                    previous = prev;
+                }
+                if let Err(mem_err) = memory.store_turn(turn).await {
+                    if let Some((existed, prev_messages, prev_agent, prev_updated)) = previous {
+                        let rollback = tokio::task::spawn_blocking(move || {
+                            if !existed {
+                                store.delete(&id)
+                            } else {
+                                store
+                                    .update(&id, &mut |data| {
+                                        data.messages = prev_messages.clone();
+                                        data.agent_name = prev_agent.clone();
+                                        data.updated_at = prev_updated.clone();
+                                    })
+                                    .map(|_| ())
+                            }
+                        })
+                        .await;
+                        if let Ok(Err(rb_err)) = rollback {
+                            tracing::warn!(
+                                error = %rb_err,
+                                "failed to roll back session store after memory store_turn error"
+                            );
+                        }
+                    }
+                    return Err(mem_err);
                 }
                 Ok(())
             })

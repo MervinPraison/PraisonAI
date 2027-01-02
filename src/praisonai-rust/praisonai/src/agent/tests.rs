@@ -1295,3 +1295,52 @@ async fn commit_memory_failure_does_not_write_to_session_store() {
         "failing memory commit must not persist to session store"
     );
 }
+
+#[tokio::test]
+async fn commit_session_store_failure_does_not_mutate_in_memory_history() {
+    use crate::session::{SessionData, SessionInfo, SessionStore};
+
+    struct FailingUpdateStore;
+
+    impl SessionStore for FailingUpdateStore {
+        fn save(&self, _data: &SessionData) -> Result<()> {
+            Err(Error::memory("simulated disk write failure"))
+        }
+        fn load(&self, session_id: &str) -> Result<SessionData> {
+            Ok(SessionData::new(session_id))
+        }
+        fn delete(&self, _session_id: &str) -> Result<()> {
+            Ok(())
+        }
+        fn exists(&self, _session_id: &str) -> bool {
+            false
+        }
+        fn list(&self, _limit: usize) -> Result<Vec<SessionInfo>> {
+            Ok(Vec::new())
+        }
+        fn update(
+            &self,
+            _session_id: &str,
+            _mutate: &mut dyn FnMut(&mut SessionData),
+        ) -> Result<SessionData> {
+            Err(Error::memory("simulated disk write failure"))
+        }
+    }
+
+    let store: Arc<dyn SessionStore> = Arc::new(FailingUpdateStore);
+    let a = agent(&Script::new([text("reply")]))
+        .session_id("disk-fail")
+        .session_store(store)
+        .build()
+        .unwrap();
+
+    let err = a.chat("hello").await.unwrap_err();
+    assert!(
+        err.to_string().contains("simulated disk write failure"),
+        "{err}"
+    );
+    assert!(
+        a.history().await.unwrap().is_empty(),
+        "failing session store commit must not leave partial turn in RAM"
+    );
+}
