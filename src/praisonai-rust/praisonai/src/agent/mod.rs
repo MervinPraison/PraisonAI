@@ -314,13 +314,25 @@ impl Agent {
     /// Clear conversation memory (and persisted session messages, if a session
     /// store is attached).
     pub async fn clear_memory(&self) -> Result<()> {
-        let mut memory = self.engine.memory.write().await;
-        memory.clear().await?;
-        drop(memory);
+        let mut memory = Arc::clone(&self.engine.memory).write_owned().await;
         if let Some(session) = &self.engine.session {
-            session.clear(self.engine.session_id()).await?;
+            let store = Arc::clone(&session.store);
+            let id = self.engine.session_id().to_string();
+            return tokio::spawn(async move {
+                tokio::task::spawn_blocking(move || {
+                    if store.exists(&id) {
+                        store.update(&id, &mut |data| data.clear())?;
+                    }
+                    Ok::<(), Error>(())
+                })
+                .await
+                .map_err(|e| Error::memory(format!("clearing session failed: {e}")))??;
+                memory.clear().await
+            })
+            .await
+            .map_err(|e| Error::memory(format!("clearing memory failed: {e}")))?;
         }
-        Ok(())
+        memory.clear().await
     }
 
     /// Get conversation history

@@ -1,8 +1,9 @@
 //! Session persistence module for PraisonAI Rust SDK.
 //!
-//! Keeps conversations on disk, so that a later run can go on with them. An
-//! agent does not do so by itself, also not with a `session_id`: restore and save
-//! its history as below.
+//! Keeps conversations on disk, so that a later run can go on with them. Attach
+//! a [`SessionStore`] via [`AgentBuilder::session_store`](crate::AgentBuilder::session_store)
+//! for automatic restore and save on every turn, or manage history manually with
+//! [`Session`] as below.
 //!
 //! # Usage
 //!

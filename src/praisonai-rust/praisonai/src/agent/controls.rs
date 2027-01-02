@@ -28,8 +28,7 @@ use crate::tools::{ToolDefinition, ToolResult};
 const DEFAULT_RISK: RiskLevel = RiskLevel::High;
 
 /// Events that an agent never fires. A hook on them would wait in vain.
-const NOT_FIRED: [HookEvent; 5] = [
-    HookEvent::SessionStart,
+const NOT_FIRED: [HookEvent; 4] = [
     HookEvent::SessionEnd,
     HookEvent::OnRetry,
     HookEvent::OnInit,
@@ -62,6 +61,10 @@ impl Controls {
             }
         }
         self.hooks.push(registry);
+    }
+
+    pub(super) fn has_hooks(&self, event: HookEvent) -> bool {
+        self.hooks.iter().any(|registry| registry.has_hooks(event))
     }
 
     /// Check prompts, tool calls, tool results and model replies against these

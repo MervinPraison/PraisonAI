@@ -262,6 +262,7 @@ impl AgentBuilder {
     ///
     /// | Event | When | A denial |
     /// |---|---|---|
+    /// | `SessionStart` | once on first run when `session_store` is set | has no effect |
     /// | `BeforeAgent` | once, on the prompt | ends the run |
     /// | `BeforeLlm` | before each model call | ends the run |
     /// | `AfterLlm` | on the text of each reply | ends the run |
@@ -389,7 +390,8 @@ impl AgentBuilder {
     /// Persist conversation turns automatically using `store`.
     ///
     /// On the first run, prior messages for [`session_id`](Self::session_id)
-    /// are restored into short-term memory; each completed turn is appended
+    /// are restored into short-term memory (unless [`with_memory`](Self::with_memory)
+    /// was already pre-populated with messages); each completed turn is appended
     /// atomically to the store. Zero overhead when not configured.
     pub fn session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
         self.session_store = Some(store);
@@ -475,6 +477,14 @@ impl AgentBuilder {
     /// that have no implementation.
     pub fn build(mut self) -> Result<Agent> {
         self.validate()?;
+        if self.session_store.is_none()
+            && self.controls.has_hooks(crate::hooks::HookEvent::SessionStart)
+        {
+            tracing::warn!(
+                event = %crate::hooks::HookEvent::SessionStart,
+                "SessionStart hooks only run when session_store is configured"
+            );
+        }
         let name: std::borrow::Cow<'static, str> = match self.name {
             Some(name) => std::borrow::Cow::Owned(name),
             None => std::borrow::Cow::Borrowed("agent"),
