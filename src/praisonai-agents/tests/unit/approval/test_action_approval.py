@@ -561,3 +561,19 @@ def test_a_call_from_code_is_judged_by_the_tool_that_code_reaches(monkeypatch):
     with pytest.raises(PermissionError):
         tool_proxy._invoke_with_approval("mail", mail, (), {"action": "send"}, policy_hook=seen["policy_hook"])
     assert len(backend.requests) == 1 and not mail.ran
+
+
+def test_a_partial_that_wraps_a_method_keeps_its_level():
+    import functools
+
+    from praisonaiagents.approval.utils import action_approval_risk
+
+    class Mail:
+        approval_actions = {"send": "critical"}
+
+        def send(self, to):
+            return "sent"
+
+    method = Mail().send
+    wrapper = functools.wraps(method)(functools.partial(lambda call, to: call(to), method))
+    assert action_approval_risk(wrapper) == "critical"

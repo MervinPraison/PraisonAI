@@ -565,7 +565,9 @@ def _stands_for(tool: Any) -> List[Any]:
         unbound = owner is not None and any(
             member is tool.func for kind in type(owner).__mro__ for member in vars(kind).values()
         )
-        return [types.MethodType(tool.func, owner) if unbound else tool.func]
+        target = types.MethodType(tool.func, owner) if unbound else tool.func
+        wrapped = getattr(tool, "__wrapped__", None)  # ``functools.wraps`` on a partial
+        return [target] if wrapped is None else [wrapped, target]
     names = ("__wrapped__", "func", "_func", "__self__")
     if inspect.ismethod(tool):  # decorated, its ``__wrapped__`` is a plain function that knows no tool
         names = ("__self__", *names[:3])
