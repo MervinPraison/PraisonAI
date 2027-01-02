@@ -42,8 +42,44 @@ const withoutComments = (code) => code.replace(/\/\*[\s\S]*?\*\//g, '');
 const withoutPrivateDocs = (code) =>
   code.replace(/^[ \t]*\/\*\*(?:(?!\*\/)[\s\S])*\*\/\n(?=[ \t]*(?:static |readonly )*private )/gm, '');
 
-/** Drops leading indentation from declaration lines while keeping JSDoc text intact. */
-const compactDeclaration = (code) => code.replace(/^[ \t]+/gm, '');
+/** Drops leading indentation from declaration lines while keeping template literals intact. */
+function compactDeclaration(code) {
+  let out = '';
+  let state = 'code';
+  let atLineStart = true;
+  const braceStack = [];
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    const next = code[i + 1];
+    if (atLineStart && state !== 'template' && (ch === ' ' || ch === '\t')) continue;
+    atLineStart = ch === '\n';
+    if (state === 'code') {
+      if (ch === '/' && next === '/') { state = 'line'; out += '//'; i++; continue; }
+      if (ch === '/' && next === '*') { state = 'block'; out += '/*'; i++; continue; }
+      if (ch === "'") state = 'single';
+      else if (ch === '"') state = 'double';
+      else if (ch === '`') state = 'template';
+      else if (ch === '{' && braceStack.length) braceStack[braceStack.length - 1]++;
+      else if (ch === '}' && braceStack.length && --braceStack[braceStack.length - 1] === 0) {
+        braceStack.pop();
+        state = 'template';
+      }
+    } else if (state === 'line') {
+      if (ch === '\n') state = 'code';
+    } else if (state === 'block') {
+      if (ch === '*' && next === '/') { state = 'code'; out += '*/'; i++; continue; }
+    } else if (state === 'single' || state === 'double') {
+      if (ch === '\\' && next !== undefined) { out += ch + next; i++; atLineStart = next === '\n'; continue; }
+      if (ch === (state === 'single' ? "'" : '"') || ch === '\n') state = 'code';
+    } else if (state === 'template') {
+      if (ch === '\\' && next !== undefined) { out += ch + next; i++; atLineStart = next === '\n'; continue; }
+      if (ch === '$' && next === '{') { braceStack.push(1); state = 'code'; out += '${'; i++; continue; }
+      if (ch === '`') state = 'code';
+    }
+    out += ch;
+  }
+  return out;
+}
 
 /**
  * The declaration files that may hand on the types of dist: nothing that they
@@ -83,16 +119,21 @@ function main() {
   for (const name of fs.readdirSync(ESM_DIR, { recursive: true })) {
     if (!name.endsWith('.d.ts')) continue;
     const file = path.join(ESM_DIR, name);
-    files.set(name.split(path.sep).join('/'), compactDeclaration(withoutPrivateDocs(rewriteDeclaration(fs.readFileSync(file, 'utf8'), path.dirname(file)))));
+    files.set(name.split(path.sep).join('/'), withoutPrivateDocs(rewriteDeclaration(fs.readFileSync(file, 'utf8'), path.dirname(file))));
     if (!hasCommonJs) continue;
     const twin = path.join(ROOT, 'dist', name);
     fs.writeFileSync(twin, compactDeclaration(withoutPrivateDocs(fs.readFileSync(twin, 'utf8'))));
   }
-  for (const [name, main] of hasCommonJs ? sharedDeclarations(files) : []) {
-    const twin = path.posix.relative(path.posix.dirname(`esm/${name}`), name).replace(/\.d\.ts$/, '.js');
-    files.set(name, `export * from '${twin}';\n${main ? `export { ${main} as default } from '${twin}';\n` : ''}`);
+  const shared = hasCommonJs ? sharedDeclarations(files) : new Map();
+  for (const [name, code] of files) {
+    if (shared.has(name)) {
+      const mainExport = shared.get(name);
+      const twin = path.posix.relative(path.posix.dirname(`esm/${name}`), name).replace(/\.d\.ts$/, '.js');
+      fs.writeFileSync(path.join(ESM_DIR, name), `export * from '${twin}';\n${mainExport ? `export { ${mainExport} as default } from '${twin}';\n` : ''}`);
+    } else {
+      fs.writeFileSync(path.join(ESM_DIR, name), compactDeclaration(code));
+    }
   }
-  for (const [name, code] of files) fs.writeFileSync(path.join(ESM_DIR, name), code);
   const manifest = esmManifest(require('../package.json'));
   fs.writeFileSync(path.join(ESM_DIR, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
 }
@@ -105,4 +146,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { rewriteDeclaration, sharedDeclarations, withoutPrivateDocs, esmManifest };
+module.exports = { rewriteDeclaration, sharedDeclarations, withoutPrivateDocs, compactDeclaration, esmManifest };

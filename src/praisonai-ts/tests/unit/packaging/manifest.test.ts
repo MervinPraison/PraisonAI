@@ -9,7 +9,7 @@ import * as ts from 'typescript';
 const ROOT = path.resolve(__dirname, '..', '..', '..');
 const SRC = path.join(ROOT, 'src');
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-const { rewriteDeclaration, sharedDeclarations, withoutPrivateDocs, esmManifest } = require('../../../scripts/esm-package.js');
+const { rewriteDeclaration, sharedDeclarations, withoutPrivateDocs, compactDeclaration, esmManifest } = require('../../../scripts/esm-package.js');
 
 const sources = fs.readdirSync(SRC, { recursive: true })
   .map(String)
@@ -182,5 +182,34 @@ describe('types for `import`', () => {
   it('leave out the docs of private members only', () => {
     expect(withoutPrivateDocs('class A {\n    /** One. */\n    a: 1;\n    /**\n     * Two.\n     */\n    private readonly b;\n    /** Three. */\n    static c: 3;\n}\n'))
       .toBe('class A {\n    /** One. */\n    a: 1;\n    private readonly b;\n    /** Three. */\n    static c: 3;\n}\n');
+  });
+
+  it('compacts normal declaration indentation while preserving multi-line template literals', () => {
+    const input = [
+      'export interface A {',
+      '    /** Uses `backtick` and single ` in doc. */',
+      '    x: number;',
+      '    quote: "`";',
+      '    tpl: `line1',
+      '      line2',
+      '    \\`still-in-tpl',
+      '      line3`;',
+      '    after: string;',
+      '}',
+      '',
+    ].join('\n');
+    expect(compactDeclaration(input)).toBe([
+      'export interface A {',
+      '/** Uses `backtick` and single ` in doc. */',
+      'x: number;',
+      'quote: "`";',
+      'tpl: `line1',
+      '      line2',
+      '    \\`still-in-tpl',
+      '      line3`;',
+      'after: string;',
+      '}',
+      '',
+    ].join('\n'));
   });
 });
