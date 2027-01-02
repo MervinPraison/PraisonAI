@@ -34,6 +34,8 @@ from ._approval_base import (
     enforce_deny_only,
     format_arguments,
     is_authorized_actor,
+    origin_chat,
+    NO_APPROVAL_CHAT,
     normalize_approvers,
     reply_edits,
     sync_wrapper,
@@ -85,13 +87,16 @@ class SlackApproval(DurableApprovalMixin):
         poll_interval: float = 3.0,
         allowed_approvers: Optional[Iterable[str]] = None,
         store: Optional[Any] = None,
+        follow_origin: bool = False,
     ):
         self._token = token or os.environ.get("SLACK_BOT_TOKEN", "")
         if not self._token:
             raise ValueError(
                 "Slack bot token is required. Pass token= or set SLACK_BOT_TOKEN env var."
             )
-        self._channel = channel or os.environ.get("SLACK_CHANNEL", "")
+        # With follow_origin, channel is the chat for a sender who may not answer.
+        self._follow_origin = follow_origin
+        self._channel = channel or ("" if follow_origin else os.environ.get("SLACK_CHANNEL", ""))
         self._timeout = timeout
         self._poll_interval = poll_interval
         self._allowed_approvers = normalize_approvers(allowed_approvers, "SLACK_APPROVERS")
@@ -155,6 +160,12 @@ class SlackApproval(DurableApprovalMixin):
         await self._persist_pending(request, self._timeout)
 
         channel = self._channel
+        if self._follow_origin:
+            channel = origin_chat("slack", self._allowed_approvers) or channel
+            if not channel:
+                decision = ApprovalDecision(approved=False, reason=NO_APPROVAL_CHAT)
+                await self._resolve_pending(request, decision)
+                return decision
         async with aiohttp.ClientSession() as session:
             if not channel:
                 try:

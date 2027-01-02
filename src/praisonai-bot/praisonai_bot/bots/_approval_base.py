@@ -102,6 +102,30 @@ def is_authorized_actor(
     return actor is not None and str(actor) in allowed_approvers
 
 
+def origin_chat(platform: str, approvers: Optional[Set[str]]) -> Optional[str]:
+    """The chat of the turn that asks, if its sender may answer the approval there.
+
+    ``None`` when there is no such turn (a scheduled run, a script), the turn is
+    on another platform, or its sender is not one of *approvers*: the approval
+    then goes to the usual approval chat, so it never waits where nobody may
+    answer it.
+    """
+    try:
+        from praisonaiagents.session.context import get_session_context
+    except ImportError:
+        return None
+    turn = get_session_context()
+    if turn.platform != platform or not turn.chat_id or not approvers:
+        return None
+    return str(turn.chat_id) if str(turn.user_id) in approvers else None
+
+
+NO_APPROVAL_CHAT = (
+    "the sender of this message may not answer approvals, and there is no approval chat to ask "
+    "instead; add the sender to approval_users or set owner_user_id"
+)
+
+
 # Characters that a chat or a browser hides, drops or uses to reorder text.
 _HIDDEN = re.compile(
     r"[\x00-\x08\x0b-\x1f\x7f-\x9f\xad\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u2069\ufeff\ud800-\udfff"

@@ -715,14 +715,21 @@ def _wire_shell_approval_backend(
     webhook_url = ch_cfg.get("approval_webhook_url") or os.environ.get("APPROVAL_WEBHOOK_URL")
     owner = bare_id(getattr(config, "owner_user_id", None), channel_type)
     chat = ""  # where an approval is asked, on a platform that can ask in a chat
+    configured = str(ch_cfg.get("approval_channel") or "").strip()
+    follow_origin = configured.lower() == "origin"  # ask in the chat of the turn
+    if follow_origin:
+        configured = ""
+        if channel_type not in _APPROVER_ENV:
+            logger.warning("approval_channel: origin is not supported on the %s channel.", channel_type or "?")
+            follow_origin = False
     if channel_type in _APPROVER_ENV:
-        chat = str(ch_cfg.get("approval_channel") or {
+        chat = str(configured or {
             "slack": owner or os.environ.get("SLACK_APPROVAL_CHANNEL"),
             "telegram": owner or os.environ.get("TELEGRAM_CHAT_ID"),
             "discord": ch_cfg.get("home_channel") or os.environ.get("DISCORD_APPROVAL_CHANNEL"),
         }[channel_type] or "").strip()
     if ch_cfg.get("approval_users") and (
-            approval_mode in ("gateway", "http") or webhook_url or not chat):
+            approval_mode in ("gateway", "http") or webhook_url or not (chat or follow_origin)):
         logger.warning(
             "approval_users of the %s channel is not used, because its approvals are not asked "
             "in a chat (see approval_mode, approval_webhook_url and approval_channel).",
@@ -731,7 +738,7 @@ def _wire_shell_approval_backend(
 
     # Tells the operator about a queued approval while no client is connected.
     notify_url = ch_cfg.get("approval_notify_url") or None
-    if notify_url and approval_mode != "gateway" and (approval_mode == "http" or webhook_url or chat):
+    if notify_url and approval_mode != "gateway" and (approval_mode == "http" or webhook_url or chat or follow_origin):
         logger.warning(
             "approval_notify_url of the %s channel is not used, because its approvals do not "
             "wait in the gateway queue. Set approval_mode: gateway to use it.",
@@ -773,7 +780,7 @@ def _wire_shell_approval_backend(
             except (ImportError, ValueError) as exc:
                 logger.warning("WebhookApproval unavailable for allow_shell: %s", exc)
 
-    if chat:
+    if chat or follow_origin:
         approvers = _parse_shell_approvers(ch_cfg, channel_type, config, chat)
         if not approvers:
             return _refuse_approvals(agent, channel_type)
@@ -785,6 +792,7 @@ def _wire_shell_approval_backend(
                     token=token,
                     channel=chat,
                     allowed_approvers=approvers,
+                    **({"follow_origin": True} if follow_origin else {}),
                 )
                 return
             except ImportError:
@@ -802,7 +810,8 @@ def _wire_shell_approval_backend(
 
             agent._approval_backend = PresentationApprovalBackend(
                 allowed_actors=approvers,
-                target=chat,
+                target=chat or None,
+                follow_origin="telegram" if follow_origin else None,
             )
             return
 
@@ -814,6 +823,7 @@ def _wire_shell_approval_backend(
                     token=token,
                     channel_id=chat,
                     allowed_approvers=approvers,
+                    **({"follow_origin": True} if follow_origin else {}),
                 )
                 return
             except ImportError:

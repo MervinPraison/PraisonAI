@@ -36,6 +36,7 @@ from ._approval_base import (
     enforce_deny_only,
     format_arguments,
     is_authorized_actor,
+    origin_chat,
     normalize_approvers,
     reply_edits,
     sync_wrapper,
@@ -83,13 +84,16 @@ class DiscordApproval(DurableApprovalMixin):
         poll_interval: float = 3.0,
         allowed_approvers: Optional[Iterable[str]] = None,
         store: Optional[Any] = None,
+        follow_origin: bool = False,
     ):
         self._token = token or os.environ.get("DISCORD_BOT_TOKEN", "")
         if not self._token:
             raise ValueError(
                 "Discord bot token is required. Pass token= or set DISCORD_BOT_TOKEN env var."
             )
-        self._channel_id = channel_id or os.environ.get("DISCORD_CHANNEL_ID", "")
+        # With follow_origin, channel_id is the chat for a sender who may not answer.
+        self._follow_origin = follow_origin
+        self._channel_id = channel_id or ("" if follow_origin else os.environ.get("DISCORD_CHANNEL_ID", ""))
         self._timeout = timeout
         self._poll_interval = poll_interval
         self._allowed_approvers = normalize_approvers(allowed_approvers, "DISCORD_APPROVERS")
@@ -153,6 +157,8 @@ class DiscordApproval(DurableApprovalMixin):
         await self._persist_pending(request, self._timeout)
 
         channel_id = self._channel_id
+        if self._follow_origin:
+            channel_id = origin_chat("discord", self._allowed_approvers) or channel_id
         if not channel_id:
             decision = ApprovalDecision(
                 approved=False,
