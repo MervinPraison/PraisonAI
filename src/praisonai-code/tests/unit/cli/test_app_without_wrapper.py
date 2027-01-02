@@ -1,4 +1,7 @@
 """``praisonai app`` without the wrapper: options as documented, then the install hint."""
+import sys
+from types import SimpleNamespace
+
 import pytest
 from typer.testing import CliRunner
 
@@ -32,3 +35,20 @@ def test_help_lists_the_options(no_wrapper):
     assert result.exit_code == 0
     for option in ("--port", "--host", "--config", "--reload", "--debug", "--name"):
         assert option in result.output
+
+
+def test_unloadable_wrapper_command_does_not_serve(monkeypatch):
+    def agent_os(**kwargs):
+        raise AssertionError("the stand-in must not start a server")
+
+    monkeypatch.setattr(cli_app, "wrapper_available", lambda: True)
+    monkeypatch.setitem(sys.modules, "praisonai.cli.commands.app", None)
+    monkeypatch.setattr(bridge, "import_wrapper_module", lambda name: SimpleNamespace(AgentOS=agent_os))
+
+    result = CliRunner(env={"COLUMNS": "200"}).invoke(cli_app.app, ["app", "--reload"])
+    assert result.exit_code == 1
+    assert result.output.split("\n")[:3] == [
+        "Error importing AgentOS: the wrapper's app command cannot be loaded",
+        "Install with: pip install 'praisonai[api]'",
+        "Aborted.",
+    ]
