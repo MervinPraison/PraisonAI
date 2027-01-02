@@ -185,7 +185,7 @@ def test_a_sub_agent_is_asked_in_that_chat(monkeypatch, background):
 
     class Child:
         def chat(self, prompt):
-            child = Agent(name="sub", llm="gpt-4o-mini", tools=[execute_command], approval=backend)
+            child = Agent(name="sub", model="gpt-4o-mini", tools=[execute_command], approval=backend)
             return str(child.execute_tool("execute_command", {"command": "ls"}))
 
     tool = create_subagent_tool(agent_factory=lambda **kwargs: Child())

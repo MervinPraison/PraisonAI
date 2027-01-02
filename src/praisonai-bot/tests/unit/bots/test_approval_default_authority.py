@@ -68,7 +68,8 @@ def test_presentation_card_in_a_group():
     assert asyncio.run(run()).approved
 
 
-def test_telegram_polling_ignores_another_member_of_the_group(monkeypatch):
+def _telegram_group(monkeypatch):
+    """A Telegram backend with no list, where another member taps before the sender."""
     monkeypatch.delenv("TELEGRAM_APPROVERS", raising=False)
     approval = TelegramApproval(token="t", chat_id="-100", poll_interval=0.01, timeout=5)
 
@@ -88,6 +89,11 @@ def test_telegram_polling_ignores_another_member_of_the_group(monkeypatch):
         return {"ok": True, "result": {}}
 
     approval._telegram_api = api
+    return approval
+
+
+def test_telegram_polling_ignores_another_member_of_the_group(monkeypatch):
+    approval = _telegram_group(monkeypatch)
 
     async def run():
         token = set_session_context(platform="telegram", user_id="111", chat_id="-100")
@@ -98,6 +104,34 @@ def test_telegram_polling_ignores_another_member_of_the_group(monkeypatch):
 
     decision = asyncio.run(run())
     assert decision.approver == "111" and not decision.approved
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_only_the_sender_answers_for_a_sub_agent(monkeypatch, background):
+    from praisonaiagents import Agent
+    from praisonaiagents.background.job_manager import get_job_manager
+    from praisonaiagents.tools.subagent_tool import create_subagent_tool
+
+    approval = _telegram_group(monkeypatch)
+    ran = []
+
+    def execute_command(command: str) -> str:
+        """Run a command."""
+        ran.append(command)
+        return "ok"
+
+    class Child:
+        def chat(self, prompt):
+            child = Agent(name="sub", model="gpt-4o-mini", tools=[execute_command], approval=approval)
+            return str(child.execute_tool("execute_command", {"command": "ls"}))
+
+    tool = create_subagent_tool(agent_factory=lambda **kwargs: Child())
+    result = _in_turn(lambda: tool["function"](task="list", background=background))
+    if background:
+        result = get_job_manager().get_result(result["job_id"], timeout=10)
+
+    # The other member's "approve" is ignored; the sender's "deny" decides.
+    assert result["success"] and ran == [], result
 
 
 def test_a_restart_keeps_the_sender_only_rule(tmp_path):
