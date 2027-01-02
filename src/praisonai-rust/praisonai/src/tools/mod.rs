@@ -89,7 +89,10 @@ pub trait Tool: Send + Sync {
     /// model as a success, whatever it says.
     async fn execute(&self, args: Value) -> Result<Value>;
 
-    /// Get the tool definition for LLM function calling
+    /// Get the tool definition for LLM function calling.
+    ///
+    /// [`ToolRegistry`] snapshots this definition when the tool is registered;
+    /// re-register the tool if its description or parameter schema changes.
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: self.name().to_string(),
@@ -195,8 +198,9 @@ impl ToolRegistry {
     /// Register a tool
     ///
     /// A tool with the same name is replaced and the new one takes its place in
-    /// the order. Use [`try_register`](Self::try_register) to reject
-    /// duplicates and names that providers refuse.
+    /// the order. The tool's [`Tool::definition`] is snapshotted at registration
+    /// time; re-register to refresh it. Use [`try_register`](Self::try_register)
+    /// to reject duplicates and names that providers refuse.
     pub fn register(&mut self, tool: impl Tool + 'static) {
         let definition = tool.definition();
         self.insert_arc(Arc::new(tool), definition);
@@ -229,7 +233,8 @@ impl ToolRegistry {
 
     /// Register a tool, failing on anything that would break later: a name that
     /// providers refuse, a name already taken, or a definition that does not
-    /// match the tool.
+    /// match the tool. The tool's [`Tool::definition`] is snapshotted at
+    /// registration time.
     pub fn try_register(&mut self, tool: impl Tool + 'static) -> Result<()> {
         self.try_register_arc(Arc::new(tool))
     }
@@ -252,7 +257,7 @@ impl ToolRegistry {
         self.tools.iter().map(|(name, _)| name.as_str()).collect()
     }
 
-    /// Get all tool definitions, in registration order
+    /// Get all cached tool definitions, in registration order.
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         self.definitions_cache.to_vec()
     }

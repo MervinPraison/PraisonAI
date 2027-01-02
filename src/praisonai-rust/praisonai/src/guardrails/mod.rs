@@ -32,7 +32,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use futures::FutureExt;
 
@@ -407,27 +407,12 @@ impl Guardrail for BlocklistGuardrail {
 /// Patterns match anywhere in the text unless anchored with `^` and `$`. An
 /// invalid pattern fails every output; [`check_patterns`](Self::check_patterns)
 /// reports it up front.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PatternGuardrail {
     /// Pattern to match (must match for success)
     pub must_match: Option<String>,
     /// Pattern to not match (must not match for success)
     pub must_not_match: Option<String>,
-    // Cached compiled regexes keyed by the pattern string they were built from,
-    // so direct mutation of the public fields never uses a stale matcher.
-    compiled_must_match: OnceLock<(String, Result<regex::Regex, String>)>,
-    compiled_must_not_match: OnceLock<(String, Result<regex::Regex, String>)>,
-}
-
-impl Clone for PatternGuardrail {
-    fn clone(&self) -> Self {
-        Self {
-            must_match: self.must_match.clone(),
-            must_not_match: self.must_not_match.clone(),
-            compiled_must_match: self.compiled_must_match.clone(),
-            compiled_must_not_match: self.compiled_must_not_match.clone(),
-        }
-    }
 }
 
 impl PatternGuardrail {
@@ -436,56 +421,50 @@ impl PatternGuardrail {
         Self {
             must_match: None,
             must_not_match: None,
-            compiled_must_match: OnceLock::new(),
-            compiled_must_not_match: OnceLock::new(),
         }
     }
 
     /// Set must match pattern
     pub fn must_match(mut self, pattern: impl Into<String>) -> Self {
         self.must_match = Some(pattern.into());
-        self.compiled_must_match = OnceLock::new();
         self
     }
 
     /// Set must not match pattern
     pub fn must_not_match(mut self, pattern: impl Into<String>) -> Self {
         self.must_not_match = Some(pattern.into());
-        self.compiled_must_not_match = OnceLock::new();
         self
     }
 
     /// Return an error if a pattern is not a valid regular expression.
     pub fn check_patterns(&self) -> crate::error::Result<()> {
-        for (pattern, cache) in [
-            (&self.must_match, &self.compiled_must_match),
-            (&self.must_not_match, &self.compiled_must_not_match),
-        ] {
-            let Some(pattern) = pattern else { continue };
-            cached_regex(pattern, cache, |res| {
-                res.as_ref().map(|_| ()).map_err(|e| crate::error::Error::config(e.clone()))
-            })?;
+        for pattern in [&self.must_match, &self.must_not_match].into_iter().flatten() {
+            compile(pattern).map(|_| ()).map_err(crate::error::Error::config)?;
         }
         Ok(())
     }
 }
 
-fn compile(pattern: &str) -> Result<regex::Regex, String> {
-    regex::Regex::new(pattern).map_err(|e| format!("Invalid guardrail pattern: {e}"))
-}
+const PATTERN_CACHE_CAPACITY: usize = 256;
 
-fn cached_regex<T>(
-    pattern: &str,
-    cache: &OnceLock<(String, Result<regex::Regex, String>)>,
-    use_compiled: impl FnOnce(&Result<regex::Regex, String>) -> T,
-) -> T {
-    let entry = cache.get_or_init(|| (pattern.to_string(), compile(pattern)));
-    if entry.0 == pattern {
-        use_compiled(&entry.1)
-    } else {
-        let fresh = compile(pattern);
-        use_compiled(&fresh)
+static PATTERN_CACHE: LazyLock<RwLock<HashMap<String, Result<regex::Regex, String>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn compile(pattern: &str) -> Result<regex::Regex, String> {
+    {
+        let cache = crate::sync::read(&PATTERN_CACHE);
+        if let Some(entry) = cache.get(pattern) {
+            return entry.clone();
+        }
     }
+    let compiled =
+        regex::Regex::new(pattern).map_err(|e| format!("Invalid guardrail pattern: {e}"));
+    let mut cache = crate::sync::write(&PATTERN_CACHE);
+    if cache.len() >= PATTERN_CACHE_CAPACITY {
+        cache.clear();
+    }
+    cache.insert(pattern.to_string(), compiled.clone());
+    compiled
 }
 
 impl Default for PatternGuardrail {
@@ -497,28 +476,19 @@ impl Default for PatternGuardrail {
 impl Guardrail for PatternGuardrail {
     fn validate(&self, output: &str) -> GuardrailResult {
         let checks = [
-            (
-                &self.must_match,
-                &self.compiled_must_match,
-                true,
-                "does not match required",
-            ),
-            (
-                &self.must_not_match,
-                &self.compiled_must_not_match,
-                false,
-                "matches forbidden",
-            ),
+            (&self.must_match, true, "does not match required"),
+            (&self.must_not_match, false, "matches forbidden"),
         ];
-        for (pattern, cache, expected, problem) in checks {
+        for (pattern, expected, problem) in checks {
             let Some(pattern) = pattern else { continue };
-            let verdict = cached_regex(pattern, cache, |compiled| match compiled {
-                Ok(regex) if regex.is_match(output) == expected => Ok(()),
-                Ok(_) => Err(format!("Output {problem} pattern: '{pattern}'")),
-                Err(error) => Err(error.clone()),
-            });
-            if let Err(error) = verdict {
-                return GuardrailResult::failure(error);
+            match compile(pattern) {
+                Ok(regex) if regex.is_match(output) == expected => {}
+                Ok(_) => {
+                    return GuardrailResult::failure(format!(
+                        "Output {problem} pattern: '{pattern}'"
+                    ));
+                }
+                Err(error) => return GuardrailResult::failure(error),
             }
         }
         GuardrailResult::pass()
@@ -1015,6 +985,33 @@ mod tests {
         let forbidden = guardrail.validate("hello and goodbye");
         assert!(forbidden.is_failure());
         assert!(forbidden.error.contains("matches forbidden"));
+    }
+
+    #[test]
+    fn test_pattern_guardrail_struct_literal_mutation_and_clone() {
+        let mut guardrail = PatternGuardrail {
+            must_match: Some("^alpha".to_string()),
+            must_not_match: None,
+        };
+        assert!(guardrail.validate("alpha 1").is_success());
+        assert!(guardrail.validate("beta 1").is_failure());
+
+        // Direct mutation of public fields must immediately use the new pattern.
+        guardrail.must_match = Some("^beta".to_string());
+        assert!(guardrail.validate("beta 1").is_success());
+        assert!(guardrail.validate("alpha 1").is_failure());
+
+        let mut cloned = guardrail.clone();
+        cloned.must_not_match = Some("secret".to_string());
+        assert!(cloned.validate("beta secret").is_failure());
+        assert!(guardrail.validate("beta secret").is_success());
+
+        let PatternGuardrail {
+            must_match,
+            must_not_match,
+        } = cloned;
+        assert_eq!(must_match.as_deref(), Some("^beta"));
+        assert_eq!(must_not_match.as_deref(), Some("secret"));
     }
 
     #[test]

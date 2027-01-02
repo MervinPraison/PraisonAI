@@ -14,12 +14,13 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
 use serde_json::Value;
-use tokio::sync::{OnceCell, RwLock};
+use tokio::sync::RwLock;
 use tokio::task::JoinSet;
 use tracing::Instrument;
 
@@ -62,86 +63,61 @@ impl Default for ToolLimits {
 
 /// Optional persistent session attachment. Zero cost when `Engine.session` is `None`.
 pub(super) struct SessionLink {
-    store: Arc<dyn SessionStore>,
-    loaded: OnceCell<()>,
+    pub(super) store: Arc<dyn SessionStore>,
+    loaded: Arc<AtomicBool>,
 }
 
 impl SessionLink {
     pub(super) fn new(store: Arc<dyn SessionStore>) -> Self {
         Self {
             store,
-            loaded: OnceCell::new(),
+            loaded: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// Restore prior session messages into memory once (without blocking the
-    /// Tokio worker thread). Returns `true` if this call performed initial load.
+    /// Tokio worker thread). Coordinated under the `memory` write lock so it
+    /// cannot race with [`Agent::clear_memory`] or [`Engine::commit`].
+    /// Returns `true` if this call performed initial session setup.
     async fn ensure_loaded(
         &self,
         session_id: &str,
         memory: &Arc<RwLock<Memory>>,
     ) -> Result<bool> {
-        let mut loaded_now = false;
-        self.loaded
-            .get_or_try_init(|| async {
-                let store = Arc::clone(&self.store);
-                let id = session_id.to_string();
-                let data = tokio::task::spawn_blocking(move || store.load(&id))
-                    .await
-                    .map_err(|e| Error::memory(format!("loading session failed: {e}")))??;
-                if !data.messages.is_empty() {
-                    let mut mem = memory.write().await;
-                    if mem.history().await?.is_empty() {
-                        let max = mem.config().max_messages;
-                        let restored = complete_tool_turns(data.get_chat_history(Some(max)));
-                        for message in restored {
-                            mem.store(message).await?;
-                        }
-                    }
-                }
-                loaded_now = true;
-                Ok::<(), Error>(())
-            })
-            .await?;
-        Ok(loaded_now)
-    }
-
-    pub(super) async fn append_turn(
-        &self,
-        session_id: &str,
-        agent_name: &str,
-        turn: &[Message],
-    ) -> Result<()> {
-        if turn.is_empty() {
-            return Ok(());
+        if self.loaded.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let mut mem = Arc::clone(memory).write_owned().await;
+        if self.loaded.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if !mem.history().await?.is_empty() {
+            self.loaded.store(true, Ordering::Release);
+            return Ok(true);
         }
         let store = Arc::clone(&self.store);
         let id = session_id.to_string();
-        let name = agent_name.to_string();
-        let entries: Vec<SessionMessage> = turn.iter().map(SessionMessage::from).collect();
-        tokio::task::spawn_blocking(move || {
-            store.update(&id, &mut |data| {
-                if data.agent_name.is_none() {
-                    data.agent_name = Some(name.clone());
-                }
-                for entry in &entries {
-                    data.add_message(entry.clone());
-                }
-            })
+        let data = tokio::task::spawn_blocking(move || store.load(&id))
+            .await
+            .map_err(|e| Error::memory(format!("loading session failed: {e}")))??;
+        if data.messages.is_empty() {
+            self.loaded.store(true, Ordering::Release);
+            return Ok(true);
+        }
+        let max = mem.config().max_messages;
+        let restored = complete_tool_turns(data.get_chat_history(Some(max)));
+        let loaded = Arc::clone(&self.loaded);
+        tokio::spawn(async move {
+            if let Err(err) = mem.store_turn(restored).await {
+                let _ = mem.clear().await;
+                return Err(err);
+            }
+            loaded.store(true, Ordering::Release);
+            Ok(())
         })
         .await
-        .map_err(|e| Error::memory(format!("saving session failed: {e}")))??;
-        Ok(())
-    }
-
-    pub(super) async fn clear(&self, session_id: &str) -> Result<()> {
-        let _ = self.loaded.set(());
-        let store = Arc::clone(&self.store);
-        let id = session_id.to_string();
-        tokio::task::spawn_blocking(move || store.update(&id, &mut |data| data.clear()))
-            .await
-            .map_err(|e| Error::memory(format!("clearing session failed: {e}")))??;
-        Ok(())
+        .map_err(|e| Error::memory(format!("restoring session failed: {e}")))??;
+        Ok(true)
     }
 }
 
@@ -434,14 +410,8 @@ impl Engine {
         output: &Progress,
     ) -> Result<()> {
         let schema = schema.as_deref();
-        let Some(prompt) = self.before_run(prompt, output).await? else {
-            let content = output.lock().content.clone();
-            self.check_replacement(schema, &content, output)?;
-            emit_text(&events, &content).await;
-            return Ok(());
-        };
 
-        // Restore persisted session history once before reading memory.
+        // Restore persisted session history once before running hooks or reading memory.
         if let Some(session) = &self.session {
             if session
                 .ensure_loaded(self.session_id(), &self.memory)
@@ -451,6 +421,13 @@ impl Engine {
                 self.controls.observe(event, || self.about(event)).await;
             }
         }
+
+        let Some(prompt) = self.before_run(prompt, output).await? else {
+            let content = output.lock().content.clone();
+            self.check_replacement(schema, &content, output)?;
+            emit_text(&events, &content).await;
+            return Ok(());
+        };
 
         // Everything that is sent. The part from `turn` on is stored at the end,
         // except `drafts`: rejected answers and what was said about them.
@@ -771,12 +748,33 @@ impl Engine {
     /// it is stored. Only a memory backend that fails halfway can leave part of a
     /// turn; [`complete_tool_turns`] keeps that from breaking later runs.
     pub(super) async fn commit(&self, turn: Vec<Message>) -> Result<()> {
-        if let Some(session) = &self.session {
-            session
-                .append_turn(self.session_id(), self.name.as_ref(), &turn)
-                .await?;
-        }
         let mut memory = Arc::clone(&self.memory).write_owned().await;
+        if let Some(session) = &self.session {
+            let store = Arc::clone(&session.store);
+            let id = self.session_id().to_string();
+            let name = self.name.as_ref().to_string();
+            return tokio::spawn(async move {
+                if !turn.is_empty() {
+                    let entries: Vec<SessionMessage> =
+                        turn.iter().map(SessionMessage::from).collect();
+                    tokio::task::spawn_blocking(move || {
+                        store.update(&id, &mut |data| {
+                            if data.agent_name.is_none() {
+                                data.agent_name = Some(name.clone());
+                            }
+                            for entry in &entries {
+                                data.add_message(entry.clone());
+                            }
+                        })
+                    })
+                    .await
+                    .map_err(|e| Error::memory(format!("saving session failed: {e}")))??;
+                }
+                memory.store_turn(turn).await
+            })
+            .await
+            .map_err(|e| Error::memory(format!("storing the turn failed: {e}")))?;
+        }
         let mut storing = Box::pin(async move { memory.store_turn(turn).await });
         // In-process memory finishes at once. Only a store that has to wait can
         // be cancelled halfway, and only that is worth a task of its own.

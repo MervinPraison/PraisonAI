@@ -994,3 +994,163 @@ async fn session_store_auto_persists_and_restores_across_agents() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn session_store_commit_cancellation_and_clear_memory_invariants() {
+    use crate::hooks::{HookEvent, HookRegistry, HookResult};
+    use crate::session::{InMemorySessionStore, SessionData, SessionInfo, SessionStore};
+    use std::sync::{Barrier, Mutex as StdMutex};
+
+    // 1. Cancelling commit while waiting for the memory write lock writes
+    //    neither to disk nor to memory.
+    let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    let a = agent(&Script::new([]))
+        .session_id("cancel-before-lock")
+        .session_store(Arc::clone(&store))
+        .build()
+        .unwrap();
+    let writing = a.engine.memory.write().await;
+    let mut commit = Box::pin(a.engine.commit(vec![Message::user("late")]));
+    assert!(futures::poll!(&mut commit).is_pending());
+    drop(commit);
+    drop(writing);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(a.history().await.unwrap().is_empty());
+    assert!(!store.exists("cancel-before-lock"));
+
+    // 2. Cancelling while SessionStore::update is in flight finishes both the
+    //    store update and memory.store_turn atomically (no disk/RAM desync).
+    struct GatedStore {
+        inner: InMemorySessionStore,
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+    }
+    impl SessionStore for GatedStore {
+        fn load(&self, id: &str) -> Result<SessionData> {
+            self.inner.load(id)
+        }
+        fn save(&self, data: &SessionData) -> Result<()> {
+            self.inner.save(data)
+        }
+        fn update(
+            &self,
+            id: &str,
+            mutate: &mut dyn FnMut(&mut SessionData),
+        ) -> Result<SessionData> {
+            self.entered.wait();
+            self.release.wait();
+            self.inner.update(id, mutate)
+        }
+        fn delete(&self, id: &str) -> Result<()> {
+            self.inner.delete(id)
+        }
+        fn exists(&self, id: &str) -> bool {
+            self.inner.exists(id)
+        }
+        fn list(&self, limit: usize) -> Result<Vec<SessionInfo>> {
+            self.inner.list(limit)
+        }
+    }
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let gated = Arc::new(GatedStore {
+        inner: InMemorySessionStore::new(),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    let gated_dyn: Arc<dyn SessionStore> = gated.clone();
+    let b = agent(&Script::new([text("done")]))
+        .session_id("cancel-mid-update")
+        .session_store(gated_dyn)
+        .build()
+        .unwrap();
+    let mut chat_fut = Box::pin(b.chat("hello"));
+    let entered_clone = Arc::clone(&entered);
+    let waiter = tokio::task::spawn_blocking(move || entered_clone.wait());
+    tokio::select! {
+        _ = &mut chat_fut => panic!("chat finished while store was gated"),
+        _ = waiter => {}
+    }
+    // Cancel the caller future right while store.update is running.
+    drop(chat_fut);
+    let release_clone = Arc::clone(&release);
+    tokio::task::spawn_blocking(move || release_clone.wait())
+        .await
+        .unwrap();
+    // Waiting on memory read synchronizes with the spawned commit finishing.
+    assert_eq!(b.history().await.unwrap().len(), 2);
+    assert_eq!(gated.load("cancel-mid-update").unwrap().messages.len(), 2);
+
+    // 3. clear_memory on a nonexistent session does not create a spurious entry
+    //    and still allows SessionStart to fire BEFORE BeforeAgent on first chat.
+    let order = Arc::new(StdMutex::new(Vec::<HookEvent>::new()));
+    let mut hooks = HookRegistry::new();
+    for event in [HookEvent::SessionStart, HookEvent::BeforeAgent] {
+        let seen = Arc::clone(&order);
+        hooks.add_hook(event, move |_| {
+            seen.lock().unwrap().push(event);
+            HookResult::allow()
+        });
+    }
+    let fresh_store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    let c = agent(&Script::new([text("hi")]))
+        .session_id("fresh-clear")
+        .session_store(Arc::clone(&fresh_store))
+        .hooks(Arc::new(hooks))
+        .build()
+        .unwrap();
+    c.clear_memory().await.unwrap();
+    assert!(!fresh_store.exists("fresh-clear"));
+    assert_eq!(c.chat("yo").await.unwrap(), "hi");
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec![HookEvent::SessionStart, HookEvent::BeforeAgent]
+    );
+
+    // 4. Failing store on clear_memory leaves in-memory history intact.
+    struct FailClearStore {
+        inner: InMemorySessionStore,
+    }
+    impl SessionStore for FailClearStore {
+        fn load(&self, id: &str) -> Result<SessionData> {
+            self.inner.load(id)
+        }
+        fn save(&self, data: &SessionData) -> Result<()> {
+            self.inner.save(data)
+        }
+        fn update(
+            &self,
+            id: &str,
+            mutate: &mut dyn FnMut(&mut SessionData),
+        ) -> Result<SessionData> {
+            let mut probe = self.inner.load(id)?;
+            let before = probe.messages.len();
+            mutate(&mut probe);
+            if before > 0 && probe.messages.is_empty() {
+                return Err(Error::memory("simulated disk clear failure"));
+            }
+            self.inner.save(&probe)?;
+            Ok(probe)
+        }
+        fn delete(&self, id: &str) -> Result<()> {
+            self.inner.delete(id)
+        }
+        fn exists(&self, id: &str) -> bool {
+            self.inner.exists(id)
+        }
+        fn list(&self, limit: usize) -> Result<Vec<SessionInfo>> {
+            self.inner.list(limit)
+        }
+    }
+    let failing: Arc<dyn SessionStore> = Arc::new(FailClearStore {
+        inner: InMemorySessionStore::new(),
+    });
+    let d = agent(&Script::new([text("kept")]))
+        .session_id("fail-clear")
+        .session_store(failing)
+        .build()
+        .unwrap();
+    assert_eq!(d.chat("save me").await.unwrap(), "kept");
+    assert!(d.clear_memory().await.is_err());
+    assert_eq!(d.history().await.unwrap().len(), 2);
+}

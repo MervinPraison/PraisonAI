@@ -79,7 +79,7 @@ praisonai-derive = { path = "../praisonai-derive", version = "=0.6.0" }
 [dev-dependencies]
 # The examples and the test for tools that return `anyhow::Result`
 anyhow = { workspace = true }
-tokio = { workspace = true, features = ["net", "macros"] }
+tokio = { workspace = true, features = ["net"] }
 tracing-subscriber = { workspace = true }
 
 [features]
