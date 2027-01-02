@@ -257,6 +257,16 @@ class BotHandler:
         from praisonaiagents.config.project_env import drop_project_env
         drop_project_env(env_path, before)
     
+    @staticmethod
+    def _enable_auto_approve(capabilities: Optional[BotCapabilities]) -> None:
+        """Turn on automatic approval for this process when the operator asked for it.
+
+        An environment variable is used so that it persists across async contexts.
+        """
+        if capabilities and capabilities.auto_approve:
+            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
+            logger.info("Auto-approve enabled for all tool executions")
+
     def start_from_config(self, config_file: str) -> None:
         """Start a bot from a single YAML config file.
         
@@ -494,9 +504,7 @@ class BotHandler:
                 f"Registered platforms: {', '.join(sorted(known))}",
             )
 
-        if capabilities and capabilities.auto_approve:
-            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
-            logger.info("Auto-approve enabled for all tool executions")
+        self._enable_auto_approve(capabilities)
 
         try:
             from praisonai_bot.bots import Bot
@@ -590,10 +598,7 @@ class BotHandler:
                 "Provide via --token or TELEGRAM_BOT_TOKEN environment variable",
             )
         
-        # Set auto-approve if enabled - use environment variable (persists across async contexts)
-        if capabilities and capabilities.auto_approve:
-            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
-            logger.info("Auto-approve enabled for all tool executions")
+        self._enable_auto_approve(capabilities)
         
         try:
             from praisonai_bot.bots import TelegramBot
@@ -647,10 +652,7 @@ class BotHandler:
                 "Provide via --token or DISCORD_BOT_TOKEN environment variable",
             )
         
-        # Set auto-approve if enabled - use environment variable (persists across async contexts)
-        if capabilities and capabilities.auto_approve:
-            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
-            logger.info("Auto-approve enabled for all tool executions")
+        self._enable_auto_approve(capabilities)
         
         try:
             from praisonai_bot.bots import DiscordBot
@@ -719,10 +721,7 @@ class BotHandler:
                 "-> App-Level Tokens (scope: connections:write)",
             )
         
-        # Set auto-approve if enabled - use environment variable (persists across async contexts)
-        if capabilities and capabilities.auto_approve:
-            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
-            logger.info("Auto-approve enabled for all tool executions")
+        self._enable_auto_approve(capabilities)
         
         try:
             from praisonai_bot.bots import SlackBot
@@ -820,10 +819,7 @@ class BotHandler:
                     "Or use --mode web (in a bot file: channels.whatsapp.whatsapp_mode: web) for token-free QR scan mode",
                 )
         
-        # Set auto-approve if enabled
-        if capabilities and capabilities.auto_approve:
-            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
-            logger.info("Auto-approve enabled for all tool executions")
+        self._enable_auto_approve(capabilities)
         
         try:
             from praisonai_bot.bots import WhatsAppBot
@@ -928,10 +924,7 @@ class BotHandler:
         if not signing_secret:
             print("Warning: LINEAR_WEBHOOK_SECRET not set - webhook signatures will not be verified")
         
-        # Set auto-approve if enabled
-        if capabilities and capabilities.auto_approve:
-            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
-            logger.info("Auto-approve enabled for all tool executions")
+        self._enable_auto_approve(capabilities)
         
         try:
             from praisonai_bot.bots import LinearBot
@@ -991,8 +984,7 @@ class BotHandler:
                 "Provide via --token or EMAIL_APP_PASSWORD environment variable",
             )
         
-        if capabilities and capabilities.auto_approve:
-            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
+        self._enable_auto_approve(capabilities)
         
         try:
             from praisonai_bot.bots import EmailBot
@@ -1041,8 +1033,7 @@ class BotHandler:
                 "Provide via --token or AGENTMAIL_API_KEY environment variable",
             )
         
-        if capabilities and capabilities.auto_approve:
-            os.environ["PRAISONAI_AUTO_APPROVE"] = "true"
+        self._enable_auto_approve(capabilities)
         
         try:
             from praisonai_bot.bots import AgentMailBot

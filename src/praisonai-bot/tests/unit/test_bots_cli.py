@@ -1025,3 +1025,12 @@ def test_what_start_from_config_passes_to_a_start_method(platform, tmp_path, mon
     else:
         assert method == _STARTS[platform][0]
         assert kwargs == {"token": "t", "agent_file": None, **passed}
+
+
+@pytest.mark.parametrize("platform", list(_STARTS))
+def test_every_start_method_logs_that_it_approves(platform, monkeypatch, caplog):
+    from praisonai_bot.cli.features.bots_cli import BotCapabilities
+
+    caplog.set_level("INFO", logger="praisonai_bot.cli.features.bots_cli")
+    _run_start(platform, BotCapabilities(auto_approve=True), monkeypatch)
+    assert caplog.messages.count("Auto-approve enabled for all tool executions") == 1
