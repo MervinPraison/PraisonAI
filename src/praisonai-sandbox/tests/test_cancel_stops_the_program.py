@@ -168,3 +168,27 @@ def test_a_noisy_docker_client_does_not_hold_the_cancel(monkeypatch):
         kill.result()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("backend", ["docker-gui", "lume-vm"])
+def test_cancelled_desktop_command_stops_the_client(tmp_path, backend):
+    """The docker or lume program that was started for the command is ended."""
+    from praisonai_sandbox.gui_desktop import DockerGuiSandbox, LumeVmSandbox
+
+    pid_file = tmp_path / "pid"
+    program = tmp_path / "client"
+    program.write_text(f'#!/bin/sh\necho $$ > "{pid_file}"\nexec sleep 60\n')
+    program.chmod(program.stat().st_mode | stat.S_IEXEC)
+    if backend == "docker-gui":
+        sandbox = DockerGuiSandbox(docker_bin=str(program))
+    else:
+        sandbox = LumeVmSandbox("vm-cancel", lume_bin=str(program))
+    sandbox._is_running = True
+
+    async def go():
+        await _cancel_when(lambda: pid_file.exists() and pid_file.read_text().strip(),
+                           sandbox.run_command("true", timeout=30))
+        # Looked at while the loop still runs, so closing it cannot be what ended the child.
+        assert _ends(int(pid_file.read_text()))
+
+    asyncio.run(go())

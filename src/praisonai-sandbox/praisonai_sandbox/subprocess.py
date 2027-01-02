@@ -6,13 +6,11 @@ Provides isolated code execution using subprocess with resource limits.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 import signal
 import sys
 import tempfile
-import time
 import uuid
 from dataclasses import replace
 from typing import Any, Dict, List, Optional, Sequence, Union
@@ -24,6 +22,8 @@ from praisonaiagents.sandbox import (
     ResourceLimits,
 )
 from praisonaiagents.sandbox.config import SecurityPolicy
+
+from ._collect import _drain_and_wait, run_and_collect
 
 logger = logging.getLogger(__name__)
 
@@ -41,19 +41,6 @@ async def _kill_group(proc) -> None:
         except ProcessLookupError:
             pass
     await _drain_and_wait(proc)
-
-
-async def _drain_and_wait(proc) -> None:
-    """Wait for a killed process, reading what is left in its pipes."""
-    # Drain first: before Python 3.12 wait() also waits for the pipes to close,
-    # which never happens while unread output has paused them.
-    pipes = (getattr(proc, "stdout", None), getattr(proc, "stderr", None))
-    drain = asyncio.gather(*(pipe.read() for pipe in pipes if isinstance(pipe, asyncio.StreamReader)))
-    try:
-        await asyncio.wait_for(drain, 0.5)
-    except asyncio.TimeoutError:  # a child that left the group still holds them open
-        proc._transport.close()
-    await proc.wait()
 
 
 class SubprocessSandbox:
@@ -333,6 +320,32 @@ class SubprocessSandbox:
 
         return None
 
+    async def _run(
+        self,
+        cmd: List[str],
+        execution_id: str,
+        limits: ResourceLimits,
+        env: Optional[Dict[str, str]],
+        working_dir: Optional[str],
+        what: str,
+    ) -> SandboxResult:
+        """Start *cmd*, which the caller has already screened, with every limit applied."""
+        policy = self.config.security_policy
+        # env is always given: without it the child would inherit the host's.
+        popen_kwargs: Dict[str, Any] = {
+            "cwd": working_dir or self._temp_dir,
+            "env": self._build_child_env(policy, env),
+        }
+        # preexec_fn is POSIX-only; omit on Windows
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+            popen_kwargs["preexec_fn"] = lambda: self._apply_rlimits(limits)
+        else:
+            logger.warning("Resource limits and session isolation not available on Windows")
+        return await run_and_collect(
+            cmd, limits.timeout_seconds, what, execution_id=execution_id,
+            max_output=policy.max_output_size, kill=_kill_group, **popen_kwargs)
+
     async def execute(
         self,
         code: str,
@@ -400,78 +413,8 @@ class SubprocessSandbox:
             cmd = [python_exe, code_file]
         cmd.extend(args)
         
-        # Build environment based on security policy instead of copying host environment
-        process_env = self._build_child_env(self.config.security_policy, env)
-        
-        started_at = time.time()
-        
-        # preexec_fn is POSIX-only; omit on Windows
-        popen_kwargs = {
-            "stdout": asyncio.subprocess.PIPE,
-            "stderr": asyncio.subprocess.PIPE,
-            "cwd": working_dir or self._temp_dir,
-            "env": process_env,
-        }
-        if os.name == "posix":
-            popen_kwargs["start_new_session"] = True
-            popen_kwargs["preexec_fn"] = lambda: self._apply_rlimits(limits)
-        else:
-            logger.warning("Resource limits and session isolation not available on Windows")
-
         try:
-            proc = await asyncio.create_subprocess_exec(*cmd, **popen_kwargs)
-            
-            try:
-                # Truncate output to max_output_size after reading
-                max_output_size = self.config.security_policy.max_output_size
-                
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(),
-                    timeout=limits.timeout_seconds,
-                )
-                
-                # Truncate output if it exceeds max_output_size
-                if max_output_size and max_output_size > 0:
-                    if len(stdout) > max_output_size:
-                        stdout = stdout[:max_output_size] + b"\n[OUTPUT TRUNCATED]"
-                    if len(stderr) > max_output_size:
-                        stderr = stderr[:max_output_size] + b"\n[OUTPUT TRUNCATED]"
-                
-                completed_at = time.time()
-                
-                return SandboxResult(
-                    execution_id=execution_id,
-                    status=SandboxStatus.COMPLETED,
-                    exit_code=proc.returncode,
-                    stdout=stdout.decode("utf-8", errors="replace"),
-                    stderr=stderr.decode("utf-8", errors="replace"),
-                    duration_seconds=completed_at - started_at,
-                    started_at=started_at,
-                    completed_at=completed_at,
-                )
-            except asyncio.TimeoutError:
-                await _kill_group(proc)
-                
-                return SandboxResult(
-                    execution_id=execution_id,
-                    status=SandboxStatus.TIMEOUT,
-                    error=f"Execution timed out after {limits.timeout_seconds}s",
-                    duration_seconds=limits.timeout_seconds,
-                    started_at=started_at,
-                    completed_at=time.time(),
-                )
-            except asyncio.CancelledError:
-                await _kill_group(proc)
-                raise
-        except Exception as e:
-            return SandboxResult(
-                execution_id=execution_id,
-                status=SandboxStatus.FAILED,
-                error=str(e),
-                duration_seconds=time.time() - started_at,
-                started_at=started_at,
-                completed_at=time.time(),
-            )
+            return await self._run(cmd, execution_id, limits, env, working_dir, "Execution")
         finally:
             if os.path.exists(code_file):
                 os.remove(code_file)
@@ -538,76 +481,7 @@ class SubprocessSandbox:
                 error=policy_error,
             )
         
-        # Build environment based on security policy instead of copying host environment
-        process_env = self._build_child_env(self.config.security_policy, env)
-        
-        started_at = time.time()
-        
-        # preexec_fn is POSIX-only; omit on Windows
-        popen_kwargs = {
-            "stdout": asyncio.subprocess.PIPE,
-            "stderr": asyncio.subprocess.PIPE,
-            "cwd": working_dir or self._temp_dir,
-            "env": process_env,
-        }
-        if os.name == "posix":
-            popen_kwargs["start_new_session"] = True
-            popen_kwargs["preexec_fn"] = lambda: self._apply_rlimits(limits)
-        else:
-            logger.warning("Resource limits and session isolation not available on Windows")
-
-        try:
-            proc = await asyncio.create_subprocess_exec(*cmd, **popen_kwargs)
-            
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(),
-                    timeout=limits.timeout_seconds,
-                )
-                
-                # Truncate output if it exceeds max_output_size
-                max_output_size = self.config.security_policy.max_output_size
-                if max_output_size and max_output_size > 0:
-                    if len(stdout) > max_output_size:
-                        stdout = stdout[:max_output_size] + b"\n[OUTPUT TRUNCATED]"
-                    if len(stderr) > max_output_size:
-                        stderr = stderr[:max_output_size] + b"\n[OUTPUT TRUNCATED]"
-                
-                completed_at = time.time()
-                
-                return SandboxResult(
-                    execution_id=execution_id,
-                    status=SandboxStatus.COMPLETED,
-                    exit_code=proc.returncode,
-                    stdout=stdout.decode("utf-8", errors="replace"),
-                    stderr=stderr.decode("utf-8", errors="replace"),
-                    duration_seconds=completed_at - started_at,
-                    started_at=started_at,
-                    completed_at=completed_at,
-                )
-            except asyncio.TimeoutError:
-                await _kill_group(proc)
-                
-                return SandboxResult(
-                    execution_id=execution_id,
-                    status=SandboxStatus.TIMEOUT,
-                    error=f"Command timed out after {limits.timeout_seconds}s",
-                    duration_seconds=limits.timeout_seconds,
-                    started_at=started_at,
-                    completed_at=time.time(),
-                )
-            except asyncio.CancelledError:
-                await _kill_group(proc)
-                raise
-        except Exception as e:
-            return SandboxResult(
-                execution_id=execution_id,
-                status=SandboxStatus.FAILED,
-                error=str(e),
-                duration_seconds=time.time() - started_at,
-                started_at=started_at,
-                completed_at=time.time(),
-            )
+        return await self._run(cmd, execution_id, limits, env, working_dir, "Command")
     
     async def write_file(
         self,
