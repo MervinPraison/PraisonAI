@@ -27,7 +27,7 @@ from .protocols import (
     get_effective_history, cleanup_orphaned_parents,
     validate_message_schema,
 )
-from .tokens import _INLINE_IMAGE_TOKEN_ESTIMATE, _INLINE_IMAGE_TYPES, estimate_tokens_heuristic
+from .tokens import estimate_message_tokens
 
 logger = get_logger(__name__)
 
@@ -378,7 +378,10 @@ class ContextStoreImpl:
             for agent_id, budget_dict in state.get("agent_budgets", {}).items():
                 self._agent_budgets[agent_id] = AgentBudget(**budget_dict)
             
-            # Clear caches
+            # Older snapshots can contain estimates based on content alone.
+            for messages in self._agent_messages.values():
+                for message in messages:
+                    self._invalidate_token_cache(message)
             self._token_cache.clear()
             self._views.clear()
             self._mutators.clear()
@@ -393,42 +396,25 @@ class ContextStoreImpl:
         if "_token_cache" in message:
             return message["_token_cache"]
         
-        # Compute hash of content
+        # Only plain text can share an estimate across messages. Tool names,
+        # calls and result IDs can change the cost even with identical text.
         content = message.get("content", "")
-        if isinstance(content, str):
-            content_hash = hash(content)
-        else:
-            content_hash = hash(json.dumps(content, sort_keys=True))
-        
-        # Check cache
-        cache_key = str(content_hash)
-        if cache_key in self._token_cache:
+        cache_key = None
+        if isinstance(content, str) and not any(
+            key in message for key in ("tool_calls", "tool_call_id", "name")
+        ):
+            cache_key = str(hash(content))
+
+        if cache_key is not None and cache_key in self._token_cache:
             tokens = self._token_cache[cache_key]
-            message["_token_cache"] = tokens
-            return tokens
-        
-        # Estimate tokens
-        if isinstance(content, str):
-            tokens = estimate_tokens_heuristic(content)
         else:
-            # Multimodal: estimate each part
-            tokens = 0
-            for part in content:
-                if isinstance(part, dict) and "text" in part:
-                    tokens += estimate_tokens_heuristic(part["text"])
-                elif isinstance(part, dict) and part.get("type") in _INLINE_IMAGE_TYPES:
-                    tokens += _INLINE_IMAGE_TOKEN_ESTIMATE
-        
-        # Add role tokens
-        tokens += 4  # Role overhead
-        
-        # Cache result
-        if len(self._token_cache) < self._cache_max_size:
-            self._token_cache[cache_key] = tokens
-        
+            tokens = estimate_message_tokens(message)
+            if cache_key is not None and len(self._token_cache) < self._cache_max_size:
+                self._token_cache[cache_key] = tokens
+
         message["_token_cache"] = tokens
         return tokens
-    
+
     def _invalidate_token_cache(self, message: Dict[str, Any]) -> None:
         """Invalidate cached token count for message."""
         message.pop("_token_cache", None)
