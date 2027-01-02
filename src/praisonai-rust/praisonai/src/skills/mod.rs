@@ -34,8 +34,10 @@ pub struct SkillProperties {
     pub compatibility: Option<String>,
     /// Allowed tools, separated by spaces or commas (`allowed-tools` in
     /// SKILL.md, where it may also be a YAML list). `None` means that the skill
-    /// does not say; an empty string means that it lists no tools. Nothing in
-    /// this module enforces it.
+    /// does not restrict tools; an empty string (`Some("")`) allows no tools.
+    /// Enforced by [`crate::AgentBuilder::skills`] using exact tool-name
+    /// matching across the union of skills that set `Some(...)`; argument-scoped
+    /// patterns and wildcards are rejected when building the agent.
     #[serde(default, alias = "allowed-tools", deserialize_with = "text_or_list")]
     pub allowed_tools: Option<String>,
     /// Additional metadata. Values that are not text are kept as text, nested

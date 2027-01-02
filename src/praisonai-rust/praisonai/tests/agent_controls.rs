@@ -1188,6 +1188,319 @@ async fn skills_are_part_of_the_instructions() {
     assert!(system.contains("Read PDF files"));
 }
 
+/// Wraps `MockLlmProvider` and records the tool names advertised on each call.
+struct RecordingTools {
+    inner: Arc<MockLlmProvider>,
+    advertised: Arc<Mutex<Vec<Option<Vec<String>>>>>,
+}
+
+impl RecordingTools {
+    fn new(inner: Arc<MockLlmProvider>) -> Self {
+        Self {
+            inner,
+            advertised: Default::default(),
+        }
+    }
+
+    fn advertised(&self) -> Vec<Option<Vec<String>>> {
+        self.advertised.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for RecordingTools {
+    async fn chat(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+    ) -> praisonai::Result<LlmResponse> {
+        let names = tools.map(|defs| defs.iter().map(|d| d.name.clone()).collect());
+        self.advertised.lock().unwrap().push(names);
+        self.inner.chat(messages, tools).await
+    }
+
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: Option<&[ToolDefinition]>,
+    ) -> praisonai::Result<Box<dyn futures::Stream<Item = praisonai::Result<String>> + Send + Unpin>>
+    {
+        let names = tools.map(|defs| defs.iter().map(|d| d.name.clone()).collect());
+        self.advertised.lock().unwrap().push(names);
+        self.inner.chat_stream(messages, tools).await
+    }
+
+    fn model(&self) -> &str {
+        self.inner.model()
+    }
+}
+
+fn skill_with_tools(name: &str, allowed_tools: Option<&str>) -> SkillProperties {
+    let mut skill = SkillProperties::new(name, format!("{name} skill"));
+    skill.allowed_tools = allowed_tools.map(str::to_string);
+    skill
+}
+
+#[tokio::test]
+async fn skill_without_allowed_tools_leaves_all_tools_unrestricted() {
+    let inner = mock(&["", "done"]);
+    inner.add_tool_calls(vec![
+        ToolCall::new("c1", "read", "{}"),
+        ToolCall::new("c2", "write", "{}"),
+    ]);
+    let llm = Arc::new(RecordingTools::new(inner));
+    let ((read, read_seen), (write, write_seen)) = (echo("read"), echo("write"));
+
+    let agent = Agent::new()
+        .name("tester")
+        .llm_provider(llm.clone())
+        .tool(read)
+        .tool(write)
+        .skills(&[skill_with_tools("general", None)])
+        .build()
+        .unwrap();
+
+    let output = agent.execute("go").await.unwrap();
+    assert_eq!(output.content, "done");
+    assert_eq!(
+        llm.advertised()[0],
+        Some(vec!["read".to_string(), "write".to_string()])
+    );
+    assert_eq!(read_seen.lock().unwrap().len(), 1);
+    assert_eq!(write_seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn skill_allowed_tools_filters_definitions_and_blocks_before_hooks_or_approval() {
+    let inner = mock(&["", "", "done"]);
+    inner.add_tool_calls(vec![
+        ToolCall::new("c1", "read", r#"{"p":"a"}"#),
+        ToolCall::new("c2", "write", r#"{"p":"b","secret":"zebra"}"#),
+    ]);
+    inner.add_tool_calls(vec![ToolCall::new("c3", "missing", "{}")]);
+    let llm = Arc::new(RecordingTools::new(inner.clone()));
+    let ((read, read_seen), (write, write_seen)) = (echo("read"), echo("write"));
+
+    let hook_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hook_log = hook_calls.clone();
+    let hooks = hook(HookEvent::BeforeTool, move |input| {
+        if let Some(name) = &input.tool_name {
+            hook_log.lock().unwrap().push(name.clone());
+        }
+        HookResult::allow()
+    });
+    let approver = Fixed::new(ApprovalDecision::Approve);
+
+    // Include an allowed-but-unregistered tool ("missing") to also verify unknown_tool hints
+    // do not leak disallowed registered tools ("write").
+    let agent = Agent::new()
+        .name("tester")
+        .llm_provider(llm.clone())
+        .tool(read)
+        .tool(write)
+        .hooks(hooks)
+        .policy(policy([redact("zebra")]))
+        .require_approval("write", RiskLevel::High)
+        .approver(approver.clone())
+        .skills(&[skill_with_tools("reader", Some("read, missing"))])
+        .build()
+        .unwrap();
+
+    let output = agent.execute("go").await.unwrap();
+    assert_eq!(output.content, "done");
+    // Only "read" is registered AND allowed.
+    assert_eq!(llm.advertised()[0], Some(vec!["read".to_string()]));
+    assert_eq!(read_seen.lock().unwrap().len(), 1);
+    assert!(write_seen.lock().unwrap().is_empty());
+
+    // Blocked call never ran BeforeTool hooks or asked the approver.
+    assert_eq!(*hook_calls.lock().unwrap(), vec!["read".to_string()]);
+    assert!(approver.asked().is_empty());
+
+    // Blocked call error reports skill restriction and redacted arguments.
+    assert!(!output.tool_calls[1].result.success);
+    assert_eq!(output.tool_calls[1].arguments["secret"], "[X]");
+    let blocked_err = output.tool_calls[1].result.error.as_deref().unwrap();
+    assert!(
+        blocked_err.contains("not allowed by the configured skills"),
+        "{blocked_err}"
+    );
+    assert!(!as_text(&agent.history().await.unwrap()).contains("zebra"));
+
+    // Unknown tool hint lists only allowed registered tools, never "write".
+    let missing_err = output.tool_calls[2].result.error.as_deref().unwrap();
+    assert!(missing_err.contains("Available tools: read"), "{missing_err}");
+    assert!(!missing_err.contains("write"), "{missing_err}");
+}
+
+#[tokio::test]
+async fn skill_empty_allowed_tools_advertises_none_and_blocks_all() {
+    let inner = calling("read", json!({}));
+    let llm = Arc::new(RecordingTools::new(inner));
+    let (read, read_seen) = echo("read");
+
+    let agent = Agent::new()
+        .name("tester")
+        .llm_provider(llm.clone())
+        .tool(read)
+        .skills(&[skill_with_tools("locked", Some(""))])
+        .build()
+        .unwrap();
+
+    let output = agent.execute("go").await.unwrap();
+    assert_eq!(output.content, "done");
+    assert_eq!(llm.advertised()[0], None);
+    assert!(read_seen.lock().unwrap().is_empty());
+    assert!(!output.tool_calls[0].result.success);
+    assert!(output.tool_calls[0]
+        .result
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("not allowed by the configured skills"));
+}
+
+#[tokio::test]
+async fn skill_allowed_tools_union_and_replacement_semantics() {
+    // 1. Union of two skills that set allowed_tools: [Some("read"), Some("write")]
+    let inner = mock(&["", "done"]);
+    inner.add_tool_calls(vec![
+        ToolCall::new("c1", "read", "{}"),
+        ToolCall::new("c2", "write", "{}"),
+        ToolCall::new("c3", "delete", "{}"),
+    ]);
+    let llm = Arc::new(RecordingTools::new(inner));
+    let ((read, read_seen), (write, write_seen), (delete, delete_seen)) =
+        (echo("read"), echo("write"), echo("delete"));
+
+    let agent = Agent::new()
+        .name("tester")
+        .llm_provider(llm.clone())
+        .tool(write)
+        .tool(delete)
+        .tool(read)
+        .skills(&[
+            skill_with_tools("s1", Some("read")),
+            skill_with_tools("s2", Some("write")),
+        ])
+        .build()
+        .unwrap();
+
+    let output = agent.execute("go").await.unwrap();
+    assert_eq!(output.content, "done");
+    // Registration order preserved ("write", then "read") for prompt caching.
+    assert_eq!(
+        llm.advertised()[0],
+        Some(vec!["write".to_string(), "read".to_string()])
+    );
+    assert_eq!(read_seen.lock().unwrap().len(), 1);
+    assert_eq!(write_seen.lock().unwrap().len(), 1);
+    assert!(delete_seen.lock().unwrap().is_empty());
+    assert!(!output.tool_calls[2].result.success);
+
+    // 2. [Some("read"), None] -> None skill does NOT weaken restriction.
+    let inner = calling("write", json!({}));
+    let llm = Arc::new(RecordingTools::new(inner));
+    let ((read, _), (write, write_seen)) = (echo("read"), echo("write"));
+    let agent = Agent::new()
+        .name("tester")
+        .llm_provider(llm.clone())
+        .tool(read)
+        .tool(write)
+        .skills(&[
+            skill_with_tools("restricted", Some("read")),
+            skill_with_tools("prompt-only", None),
+        ])
+        .build()
+        .unwrap();
+
+    let output = agent.execute("go").await.unwrap();
+    assert_eq!(llm.advertised()[0], Some(vec!["read".to_string()]));
+    assert!(write_seen.lock().unwrap().is_empty());
+    assert!(!output.tool_calls[0].result.success);
+
+    // 3. Second .skills(&[]) call clears prior restriction.
+    let inner = calling("write", json!({}));
+    let llm = Arc::new(RecordingTools::new(inner));
+    let ((read, _), (write, write_seen)) = (echo("read"), echo("write"));
+    let agent = Agent::new()
+        .name("tester")
+        .llm_provider(llm.clone())
+        .tool(read)
+        .tool(write)
+        .skills(&[skill_with_tools("restricted", Some("read"))])
+        .skills(&[])
+        .build()
+        .unwrap();
+
+    let output = agent.execute("go").await.unwrap();
+    assert_eq!(
+        llm.advertised()[0],
+        Some(vec!["read".to_string(), "write".to_string()])
+    );
+    assert_eq!(write_seen.lock().unwrap().len(), 1);
+    assert!(output.tool_calls[0].result.success);
+}
+
+#[test]
+fn skill_allowed_tools_rejects_scoped_patterns_and_wildcards_fail_closed() {
+    let scoped = Agent::new()
+        .skills(&[skill_with_tools("git", Some("Read, Bash(git add:*)"))])
+        .build();
+    match scoped {
+        Err(Error::Unsupported(msg)) => {
+            assert!(msg.contains("Bash(git add:*)"), "{msg}");
+            assert!(msg.contains("PolicyEngine"), "{msg}");
+        }
+        other => panic!("expected Error::Unsupported for scoped pattern, got {other:?}"),
+    }
+
+    let wildcard = Agent::new()
+        .skills(&[skill_with_tools("glob", Some("read_*"))])
+        .build();
+    match wildcard {
+        Err(Error::Config(msg)) => {
+            assert!(msg.contains("read_*"), "{msg}");
+        }
+        other => panic!("expected Error::Config for wildcard, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn dynamically_added_tools_respect_skill_allowed_tools() {
+    let inner = mock(&["", "done"]);
+    inner.add_tool_calls(vec![
+        ToolCall::new("c1", "late_allowed", "{}"),
+        ToolCall::new("c2", "late_blocked", "{}"),
+    ]);
+    let llm = Arc::new(RecordingTools::new(inner));
+    let (read, _) = echo("read");
+    let (late_allowed, allowed_seen) = echo("late_allowed");
+    let (late_blocked, blocked_seen) = echo("late_blocked");
+
+    let agent = Agent::new()
+        .name("tester")
+        .llm_provider(llm.clone())
+        .tool(read)
+        .skills(&[skill_with_tools("dynamic", Some("read, late_allowed"))])
+        .build()
+        .unwrap();
+
+    agent.try_add_tool(late_allowed).await.unwrap();
+    agent.try_add_tool(late_blocked).await.unwrap();
+
+    let output = agent.execute("go").await.unwrap();
+    assert_eq!(output.content, "done");
+    assert_eq!(
+        llm.advertised()[0],
+        Some(vec!["read".to_string(), "late_allowed".to_string()])
+    );
+    assert_eq!(allowed_seen.lock().unwrap().len(), 1);
+    assert!(blocked_seen.lock().unwrap().is_empty());
+    assert!(output.tool_calls[0].result.success);
+    assert!(!output.tool_calls[1].result.success);
+}
+
 /// The two calls that keep a conversation: `restore_into`, `sync_history`.
 #[tokio::test]
 async fn a_session_continues_with_its_tool_calls_in_a_new_agent() {

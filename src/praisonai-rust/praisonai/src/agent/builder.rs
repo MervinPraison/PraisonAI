@@ -2,6 +2,7 @@
 //!
 //! Provides a fluent API for constructing agents.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -84,6 +85,7 @@ pub struct AgentBuilder {
     session_id: Option<String>,
     session_store: Option<Arc<dyn SessionStore>>,
     skills: Option<String>,
+    skill_allowed_tools: Option<Vec<String>>,
     output_schema: Option<OutputSchema>,
 }
 
@@ -107,6 +109,7 @@ impl AgentBuilder {
             session_id: None,
             session_store: None,
             skills: None,
+            skill_allowed_tools: None,
             output_schema: None,
         }
     }
@@ -399,10 +402,31 @@ impl AgentBuilder {
     }
 
     /// Append these skills to the instructions, each with its description and,
-    /// if loaded, its own instructions. A second call replaces the skills of the
-    /// first. The `allowed_tools` of a skill are not enforced.
+    /// if loaded, its own instructions, and enforce their `allowed_tools`
+    /// restrictions. A second call replaces the skills and tool allowlist of
+    /// the first.
+    ///
+    /// When no skill sets `allowed_tools` (all are `None`, or `skills` is
+    /// empty), all registered tools remain available with zero overhead. When
+    /// one or more skills set `allowed_tools`, only tools whose exact name
+    /// appears in the union of those lists are advertised to the model or
+    /// permitted to run (`Some("")` allows no tools; a skill with `None` does
+    /// not widen another skill's restriction).
+    ///
+    /// `build` fails closed on argument-scoped patterns such as
+    /// `Bash(git add:*)` (`Error::Unsupported`) and wildcards such as `read_*`
+    /// (`Error::Config`).
     pub fn skills(mut self, skills: &[SkillProperties]) -> Self {
         self.skills = (!skills.is_empty()).then(|| generate_skills_xml(skills));
+        let mut allowed: Option<Vec<String>> = None;
+        for skill in skills {
+            if skill.allowed_tools.is_some() {
+                allowed
+                    .get_or_insert_with(Vec::new)
+                    .extend(skill.get_allowed_tools().into_iter().map(str::to_string));
+            }
+        }
+        self.skill_allowed_tools = allowed;
         self
     }
 
@@ -520,6 +544,28 @@ impl AgentBuilder {
                 )));
             }
             tracing::warn!(%tool, "a tool that needs approval is not registered (yet)");
+        }
+        if let Some(entries) = self.skill_allowed_tools.take() {
+            let mut allowed = HashSet::with_capacity(entries.len());
+            for entry in entries {
+                if entry.contains('(') || entry.contains(')') {
+                    return Err(Error::unsupported(format!(
+                        "skill allowed_tools pattern '{entry}' with argument scopes is not \
+                         supported; list exact tool names or use PolicyEngine for argument rules"
+                    )));
+                }
+                if entry.contains('*') {
+                    return Err(Error::config(format!(
+                        "skill allowed_tools wildcard '{entry}' is not supported; \
+                         list exact tool names"
+                    )));
+                }
+                allowed.insert(entry);
+            }
+            for tool in allowed.iter().filter(|t| !tools.has(t)) {
+                tracing::warn!(%tool, "a tool in skill allowed_tools is not registered (yet)");
+            }
+            self.controls.set_allowed_tools(Some(allowed));
         }
         self.controls.add_policies(self.policies)?;
         if let Some(config) = self.context {

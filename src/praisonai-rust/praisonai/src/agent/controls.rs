@@ -4,7 +4,7 @@
 //! Everything here fails closed: a control that cannot decide denies.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -51,9 +51,32 @@ pub(super) struct Controls {
     pub(super) input_guardrails: GuardrailChain,
     pub(super) output_guardrails: GuardrailChain,
     context: Option<ContextManager>,
+    /// Tool allowlist from configured skills. `None` means unrestricted.
+    allowed_tools: Option<HashSet<String>>,
 }
 
 impl Controls {
+    pub(super) fn set_allowed_tools(&mut self, tools: Option<HashSet<String>>) {
+        self.allowed_tools = tools;
+    }
+
+    pub(super) fn is_tool_allowed(&self, name: &str) -> bool {
+        self.allowed_tools
+            .as_ref()
+            .is_none_or(|set| set.contains(name))
+    }
+
+    pub(super) fn filter_definitions(&self, defs: Arc<[ToolDefinition]>) -> Arc<[ToolDefinition]> {
+        match &self.allowed_tools {
+            None => defs,
+            Some(set) => defs
+                .iter()
+                .filter(|d| set.contains(&d.name))
+                .cloned()
+                .collect::<Vec<_>>()
+                .into(),
+        }
+    }
     pub(super) fn add_hooks(&mut self, registry: Arc<HookRegistry>) {
         for event in NOT_FIRED {
             if registry.has_hooks(event) {
