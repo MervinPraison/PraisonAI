@@ -36,16 +36,9 @@ from praisonaiagents.context.artifacts import (
     compute_checksum,
 )
 
+from ._text_lines import grep_lines, strip_line_ending, tail_lines
+
 logger = logging.getLogger(__name__)
-
-
-def _strip_line_ending(line: str) -> str:
-    """Remove a single trailing LF or CRLF line terminator."""
-    if line.endswith("\n"):
-        line = line[:-1]
-        if line.endswith("\r"):
-            line = line[:-1]
-    return line
 
 
 class TerminalLogger:
@@ -201,49 +194,7 @@ class TerminalLogger:
         if not log_path.exists():
             return "No terminal session found."
         
-        if lines <= 0:
-            return ""
-        
-        # Efficient tail reading raw bytes from EOF so UTF-8 sequences across
-        # chunk boundaries are not split before decoding.
-        with open(log_path, "rb") as f:
-            f.seek(0, 2)
-            file_size = f.tell()
-            if file_size == 0:
-                return ""
-            
-            f.seek(file_size - 1)
-            ends_with_newline = f.read(1) == b"\n"
-            # A trailing newline terminates the last line rather than starting
-            # an extra empty line; require one more newline before stopping early
-            # so any leading partial line can be discarded safely.
-            target_newlines = lines + (1 if ends_with_newline else 0)
-            
-            chunk_size = 8192
-            chunks: List[bytes] = []
-            newline_count = 0
-            position = file_size
-            
-            while position > 0 and newline_count < target_newlines:
-                read_size = min(chunk_size, position)
-                position -= read_size
-                f.seek(position)
-                chunk = f.read(read_size)
-                chunks.append(chunk)
-                newline_count += chunk.count(b"\n")
-        
-        data = b"".join(reversed(chunks))
-        if ends_with_newline:
-            data = data[:-1]
-            if data.endswith(b"\r"):
-                data = data[:-1]
-        if position > 0:
-            first_nl = data.find(b"\n")
-            if first_nl != -1:
-                data = data[first_nl + 1:]
-        
-        text = data.decode("utf-8", errors="replace").replace("\r\n", "\n")
-        return "\n".join(text.split("\n")[-lines:])
+        return tail_lines(log_path, lines)
     
     def grep_session(
         self,
@@ -274,27 +225,15 @@ class TerminalLogger:
         except re.error:
             regex = re.compile(re.escape(pattern), re.IGNORECASE)
         
-        matches = []
-        with open(log_path, "r", encoding="utf-8", errors="replace", newline="\n") as f:
-            all_lines = [_strip_line_ending(line) for line in f]
-        
-        for i, line in enumerate(all_lines):
-            if regex.search(line):
-                start = max(0, i - 2)
-                end = min(len(all_lines), i + 3)
-                
-                match = GrepMatch(
-                    line_number=i + 1,
-                    line_content=line,
-                    context_before=all_lines[start:i],
-                    context_after=all_lines[i + 1:end],
-                )
-                matches.append(match)
-                
-                if len(matches) >= max_matches:
-                    break
-        
-        return matches
+        # Only LF ends a line here (a bare CR is progress output), and the
+        # line ending is not searched.
+        return grep_lines(
+            log_path,
+            lambda line: regex.search(strip_line_ending(line)),
+            context_lines=2,
+            max_matches=max_matches,
+            newline="\n",
+        )
     
     def get_commands(
         self,
