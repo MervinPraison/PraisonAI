@@ -35,6 +35,8 @@ import urllib.request
 import uuid
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from private_file import write_private_file
+
 MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -1244,48 +1246,7 @@ class _StdlibRunJournal:
 
     def _write_meta(self) -> None:
         raw = json.dumps(scrub_recursive(self._meta), indent=2, sort_keys=True).encode("utf-8")
-        tmp_path = self.run_dir / (
-            f".run.json.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
-        )
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(str(tmp_path), flags, 0o600)
-        try:
-            if hasattr(os, "fchmod"):
-                try:
-                    os.fchmod(fd, 0o600)
-                except OSError:
-                    pass
-            with os.fdopen(fd, "wb") as fh:
-                fd = -1
-                fh.write(raw)
-                fh.flush()
-        except BaseException:
-            if fd >= 0:
-                os.close(fd)
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-            raise
-        try:
-            for attempt in range(15):
-                try:
-                    os.replace(tmp_path, self.run_meta_path)
-                    break
-                except PermissionError:
-                    # Windows NTFS raises sharing-violation PermissionError when a
-                    # concurrent reader holds run.json open during MoveFileExW.
-                    if os.name != "nt" or attempt >= 14:
-                        raise
-                    time.sleep(min(0.025, 0.002 * (attempt + 1)))
-        except BaseException:
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
-            raise
+        write_private_file(self.run_meta_path, raw)
 
     def record_event(self, kind: str, payload: Mapping[str, Any]) -> Dict[str, Any]:
         self._seq += 1
@@ -4421,40 +4382,8 @@ class ComputerManager:
             payload["last_granted_cdhash"] = self._last_granted_cdhash
         if self._last_granted_cdhashes:
             payload["last_granted_cdhashes"] = dict(self._last_granted_cdhashes)
-        tmp = self._config_path.with_name(
-            f".{self._config_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-        )
         raw = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(str(tmp), flags, 0o600)
-        try:
-            if hasattr(os, "fchmod"):
-                try:
-                    os.fchmod(fd, 0o600)
-                except OSError:
-                    pass
-            with os.fdopen(fd, "wb") as fh:
-                fd = -1
-                fh.write(raw)
-                fh.flush()
-        except BaseException:
-            if fd >= 0:
-                os.close(fd)
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
-        try:
-            os.replace(tmp, self._config_path)
-        except BaseException:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            raise
+        write_private_file(self._config_path, raw)
         self._signing_config_dirty = False
 
     def _enrich_signing_diagnostics(

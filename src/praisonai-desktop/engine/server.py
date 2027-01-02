@@ -396,34 +396,13 @@ def write_engine_token(
         clear_engine_token(target)
         return None
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.parent / f".{target.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(str(tmp), flags, 0o600)
-    try:
-        if hasattr(os, "fchmod"):
-            os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as fh:
-            fd = -1
-            fh.write(value.encode("utf-8"))
-            fh.flush()
-    except BaseException:
-        if fd >= 0:
-            os.close(fd)
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
-    try:
-        _replace_with_retry(tmp, target)
-    except BaseException:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        raise
+    # Found the way computer is: some tests load this file without its folder.
+    engine_dir = str(pathlib.Path(__file__).resolve().parent)
+    if engine_dir not in sys.path:
+        sys.path.insert(0, engine_dir)
+    from private_file import write_private_file
+
+    write_private_file(target, value.encode("utf-8"), require_mode=True)
     return target
 
 
