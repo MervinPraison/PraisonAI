@@ -4,6 +4,7 @@
  */
 
 import type { GatewayConfig } from '../../gateway/config';
+import { isOwnFile } from '../../utils/data-dir';
 import { fail } from '../output/errors';
 import { printPlainHelp } from '../output/help';
 import { exitInvalidArgs } from '../runtime/exit';
@@ -40,10 +41,15 @@ async function read(options: Record<string, unknown>, onFile?: (path: string) =>
     ...addressOverrides(options),
     onFile,
     findTool: async (name) => {
+      const { isPath, loadTools, savedTools } = await import('../runtime/tools');
+      // A saved tool goes before a built-in one of the same name, as in `run --tools`.
+      if (savedTools().some((tool) => tool.name === name)) return (await loadTools(name))[0];
       const { loadTools: loadSdkTools } = await import('../../agent/features/toolsets');
       const known = await loadSdkTools([name]).catch(() => undefined);
       if (known?.[name]) return known[name];
-      const { loadTools } = await import('../runtime/tools');
+      if (!isOwnFile(file) && name.split(',').some((one) => isPath(one.trim()))) {
+        throw new Error('only the name of a tool works in this file. If you trust the tool, run "praisonai-ts tools add <file>" and write its name in place of the path.');
+      }
       return (await loadTools(name))[0];
     },
   });

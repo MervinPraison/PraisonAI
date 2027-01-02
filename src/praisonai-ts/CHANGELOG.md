@@ -4,6 +4,9 @@ What changed in each release of the `praisonai` npm package.
 
 ## Unreleased
 
+- **Changed:** `praisonai-ts gateway` takes the tools of its file by name. A path below `tools:` works only when the
+  file is in your PraisonAI folder or one folder below it; save a tool with `praisonai-ts tools add` and write its
+  name. In such a file a tool you saved goes before a built-in one of the same name.
 - `FastContext` scores its sources for every question. The scores of the first question were kept, so each later one
   got the text that matched the first. Two different questions can no longer share a cached answer, and
   registering or clearing sources drops the cached ones.
