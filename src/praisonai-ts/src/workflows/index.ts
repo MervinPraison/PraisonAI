@@ -695,13 +695,17 @@ export class AgentFlow<TInput = any, TOutput = any> {
   }
 
   /**
-   * Add a step using a simpler syntax
+   * Add a named step: a function, or an agent, which works on what the step before returned.
    */
-  step<TStepInput = any, TStepOutput = any>(
-    name: string,
-    execute: StepFunction<TStepInput, TStepOutput>
-  ): this {
-    return this.addStep({ name, execute });
+  step(name: string, agent: AgentLikeStep): this;
+  step<TStepInput = any, TStepOutput = any>(name: string, execute: StepFunction<TStepInput, TStepOutput>): this;
+  step(name: string, execute: StepFunction | AgentLikeStep): this {
+    if (typeof execute === 'function' || typeof execute?.chat !== 'function') {
+      return this.addStep({ name, execute: execute as StepFunction });
+    }
+    const task = new Task({ name, execute: (input: any, context) => chatInScope(execute, inputPrompt(input, context), context) });
+    noteStepAgent(task, execute);
+    return this.addStep(task);
   }
 
   /**
