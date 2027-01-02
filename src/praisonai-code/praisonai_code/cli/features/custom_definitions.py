@@ -946,7 +946,15 @@ class TemplateInterpolator:
         returncode = process.wait()
         if returncode != 0 and not capped:
             try:
-                errors.extend(process.stderr.read(65536) or b"")
+                # All that is left (a command may enlarge its pipe), but not for
+                # ever: a child may go on writing.
+                drain_until = time.monotonic() + 1
+                while time.monotonic() < drain_until:
+                    chunk = process.stderr.read(65536)
+                    if not chunk:
+                        break
+                    errors.extend(chunk)
+                    del errors[:-SHELL_SUBSTITUTION_MAX_BYTES]
             except (OSError, AttributeError):
                 pass
             finally:
