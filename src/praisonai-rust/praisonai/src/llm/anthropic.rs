@@ -72,6 +72,9 @@ pub(super) const EXTRA: &str = "praisonai_anthropic";
 /// The `stop_reason` of a reply that does not match the schema, which is rare.
 const SCHEMA_FAILED: &str = "schema_enforcement_failed";
 
+/// Sent before a conversation that starts with the assistant.
+const NO_START: &str = "(Earlier messages, if any, are not shown.)";
+
 /// The Messages API.
 struct Messages;
 
@@ -236,6 +239,9 @@ fn conversation(messages: &[Message]) -> Result<(String, Vec<Value>), LlmFailure
     });
     if asks_nothing && turns.last().is_some_and(|(role, _)| *role == "assistant") {
         return Err(refused("the last message of the user is blank"));
+    }
+    if turns.first().is_some_and(|(role, _)| *role == "assistant") {
+        turns.insert(0, ("user", vec![json!({"type": "text", "text": NO_START})]));
     }
     let turns = turns.into_iter();
     let turns = turns.map(|(role, content)| {
@@ -538,7 +544,7 @@ impl Answer {
                 None
             }
             "signature_delta" if block.is("thinking") => {
-                block.data["signature"] = more("signature")?.into();
+                block.append("signature", more("signature")?);
                 None
             }
             _ => None,
@@ -1151,6 +1157,79 @@ mod tests {
                 call("c2", "g", json!({})),
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn split_signature_deltas_are_concatenated() {
+        let wire = [
+            start(),
+            block(
+                0,
+                json!({"type": "thinking", "thinking": "", "signature": ""}),
+                &[
+                    json!({"type": "thinking_delta", "thinking": "step 1"}),
+                    json!({"type": "signature_delta", "signature": "sig-part-1"}),
+                    json!({"type": "signature_delta", "signature": "sig-part-2"}),
+                    json!({"type": "signature_delta", "signature": "sig-part-3"}),
+                ],
+            ),
+            block(1, call("c1", "f", json!({})), &[]),
+            end("tool_use"),
+        ]
+        .concat();
+        let server = TestServer::start([Answered::sse([wire])]).await;
+        let (events, failure) = stream(config(&server.base_url)).await;
+        assert_eq!(failure, None);
+        let Some(LlmEvent::Completed(answer)) = events.into_iter().last() else {
+            panic!("no reply");
+        };
+        assert_eq!(
+            turns(&[Message::user("Hi"), kept(answer)])[1]["content"],
+            json!([
+                thinking("step 1", "sig-part-1sig-part-2sig-part-3"),
+                call("c1", "f", json!({})),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_history_starting_with_assistant_is_prefixed_with_a_user_turn() {
+        let messages = [
+            Message::system("Be brief"),
+            Message::assistant("Earlier"),
+            Message::user("Next"),
+        ];
+        assert_eq!(
+            turns(&messages),
+            json!([
+                {"role": "user", "content": [text(NO_START)]},
+                {"role": "assistant", "content": [text("Earlier")]},
+                {"role": "user", "content": [text("Next")]},
+            ])
+        );
+
+        let mut asks = Message::assistant("");
+        asks.tool_calls = Some(vec![ToolCall::new("1", "weather", "{}")]);
+        let history = [
+            Message::user("long ".repeat(400)),
+            asks,
+            Message::tool("1", "clear"),
+            Message::assistant("Clear"),
+            Message::user("Thanks"),
+        ];
+        let trimmed = crate::context::OptimizerStrategy::Truncate
+            .fit(&history, 100)
+            .unwrap();
+        assert_eq!(trimmed[0].role, Role::Assistant);
+        let sent = turns(&trimmed);
+        let roles: Vec<_> = sent
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|turn| turn["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "user", "assistant", "user"]);
+        assert_eq!(sent[0]["content"], json!([text(NO_START)]));
     }
 
     #[tokio::test]

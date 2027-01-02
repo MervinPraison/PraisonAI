@@ -191,22 +191,26 @@ pub struct SessionData {
 const LAST_COMPACTION: &str = "last_compaction";
 
 /// Index where the last `max` messages start, moved so that it never lands
-/// between an assistant's tool calls and their results.
+/// between an assistant's tool calls and their results or leaves an orphaned
+/// leading assistant reply when a later turn exists.
 fn tail_start(messages: &[SessionMessage], max: usize) -> usize {
     let len = messages.len();
     if len <= max {
         return 0;
     }
-    let start = len - max;
-    let is_boundary = |i: &usize| messages[*i].role != "tool";
     if max == 0 {
         return len;
     }
-    // If one tool exchange alone is longer than `max`, keep all of it rather
-    // than nothing.
+    let start = len - max;
+    let is_turn_start = |i: &usize| !matches!(messages[*i].role.as_str(), "tool" | "assistant");
+    let is_exchange_start = |i: &usize| messages[*i].role != "tool";
+    // Prefer starting on a turn boundary (user/system) inside the window so
+    // earlier assistant replies are not orphaned. Within a single turn longer
+    // than `max`, fall back to the nearest tool-exchange boundary.
     (start..len)
-        .find(is_boundary)
-        .or_else(|| (0..start).rev().find(is_boundary))
+        .find(is_turn_start)
+        .or_else(|| (start..len).find(is_exchange_start))
+        .or_else(|| (0..start).rev().find(is_exchange_start))
         .unwrap_or(start)
 }
 
@@ -1314,6 +1318,58 @@ mod tests {
         let store = FileSessionStore::with_dir(&dir.0).max_messages(1);
         store.save(&data).unwrap();
         assert_eq!(store.load("s").unwrap().messages.len(), 2);
+    }
+
+    #[test]
+    fn trimming_with_odd_limit_starts_on_a_user_turn() {
+        let mut data = SessionData::new("s");
+        for i in 1..=3 {
+            data.add_message(SessionMessage::user(format!("q{i}")));
+            data.add_message(SessionMessage::assistant(format!("a{i}")));
+        }
+
+        let three = data.get_chat_history(Some(3));
+        assert_eq!(three.len(), 2);
+        assert_eq!(three[0].role, Role::User);
+        assert_eq!(three[0].content, "q3");
+        assert_eq!(three[1].content, "a3");
+
+        let five = data.get_chat_history(Some(5));
+        assert_eq!(five.len(), 4);
+        assert_eq!(five[0].role, Role::User);
+        assert_eq!(five[0].content, "q2");
+
+        // Saving through FileSessionStore also trims to a user boundary.
+        let dir = TestDir::new();
+        let store = FileSessionStore::with_dir(&dir.0).max_messages(3);
+        store.save(&data).unwrap();
+        let loaded = store.load("s").unwrap();
+        assert_eq!(loaded.messages.len(), 2);
+        assert_eq!(loaded.messages[0].role, "user");
+        assert_eq!(loaded.messages[0].content, "q3");
+
+        // Tool exchange followed by another turn skips both tool and trailing assistant.
+        let mut with_tools = SessionData::new("t");
+        with_tools.add_message(SessionMessage::user("q1"));
+        for message in &tool_exchange() {
+            with_tools.add_message(message.into());
+        }
+        with_tools.add_message(SessionMessage::assistant("a1"));
+        with_tools.add_message(SessionMessage::user("q2"));
+        with_tools.add_message(SessionMessage::assistant("a2"));
+        let trimmed = with_tools.get_chat_history(Some(4));
+        assert_eq!(trimmed.len(), 2);
+        assert_eq!(trimmed[0].role, Role::User);
+        assert_eq!(trimmed[0].content, "q2");
+
+        // A session containing only assistant messages still keeps the tail.
+        let mut assistants_only = SessionData::new("a");
+        for i in 1..=3 {
+            assistants_only.add_message(SessionMessage::assistant(format!("a{i}")));
+        }
+        let kept = assistants_only.get_chat_history(Some(2));
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].content, "a2");
     }
 
     #[tokio::test]
