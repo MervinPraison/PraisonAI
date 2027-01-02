@@ -311,10 +311,16 @@ impl Agent {
         tools.len()
     }
 
-    /// Clear conversation memory
+    /// Clear conversation memory (and persisted session messages, if a session
+    /// store is attached).
     pub async fn clear_memory(&self) -> Result<()> {
         let mut memory = self.engine.memory.write().await;
-        memory.clear().await
+        memory.clear().await?;
+        drop(memory);
+        if let Some(session) = &self.engine.session {
+            session.clear(self.engine.session_id()).await?;
+        }
+        Ok(())
     }
 
     /// Get conversation history

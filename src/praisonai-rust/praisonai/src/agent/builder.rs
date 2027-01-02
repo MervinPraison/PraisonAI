@@ -16,11 +16,12 @@ use crate::hooks::HookRegistry;
 use crate::llm::{provider_for, LlmConfig, LlmProvider, OutputSchema};
 use crate::memory::Memory;
 use crate::policy::PolicyEngine;
+use crate::session::SessionStore;
 use crate::skills::{generate_skills_xml, SkillProperties};
 use crate::tools::{Tool, ToolRegistry};
 
 use super::controls::Controls;
-use super::run::{Engine, ToolLimits};
+use super::run::{Engine, SessionLink, ToolLimits};
 use super::Agent;
 
 /// Configuration for an agent, as [`AgentBuilder`] keeps it. Set it with the
@@ -81,6 +82,7 @@ pub struct AgentBuilder {
     policies: Vec<Arc<PolicyEngine>>,
     context: Option<ContextConfig>,
     session_id: Option<String>,
+    session_store: Option<Arc<dyn SessionStore>>,
     skills: Option<String>,
     output_schema: Option<OutputSchema>,
 }
@@ -103,6 +105,7 @@ impl AgentBuilder {
             policies: Vec::new(),
             context: None,
             session_id: None,
+            session_store: None,
             skills: None,
             output_schema: None,
         }
@@ -375,11 +378,21 @@ impl AgentBuilder {
 
     /// The session ID that hooks and approvers see. Default: the agent's ID.
     ///
-    /// This does not store anything. To keep a conversation, see
-    /// [`Session::restore_into`](crate::session::Session::restore_into) and
-    /// [`Session::sync_history`](crate::session::Session::sync_history).
+    /// Without [`session_store`](Self::session_store) this does not persist
+    /// turns; pair with [`session_store`](Self::session_store) for automatic
+    /// restore and save across runs.
     pub fn session_id(mut self, id: impl Into<String>) -> Self {
         self.session_id = Some(id.into());
+        self
+    }
+
+    /// Persist conversation turns automatically using `store`.
+    ///
+    /// On the first run, prior messages for [`session_id`](Self::session_id)
+    /// are restored into short-term memory; each completed turn is appended
+    /// atomically to the store. Zero overhead when not configured.
+    pub fn session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
+        self.session_store = Some(store);
         self
     }
 
@@ -440,6 +453,14 @@ impl AgentBuilder {
             if timeouts.iter().any(Duration::is_zero) {
                 return Err(Error::config("LLM timeouts must be longer than zero"));
             }
+        }
+        if self.session_store.is_some()
+            && self
+                .session_id
+                .as_deref()
+                .is_some_and(|id| id.trim().is_empty())
+        {
+            return Err(Error::config("session_id must not be empty"));
         }
         Ok(())
     }
@@ -507,11 +528,17 @@ impl AgentBuilder {
             }
             None => Memory::try_in_memory(self.memory_config)?,
         };
+        if self.session_store.is_some() && !memory.config().use_short_term {
+            return Err(Error::config(
+                "cannot persist a session when short-term memory is disabled",
+            ));
+        }
 
         let id = uuid::Uuid::new_v4().to_string();
         Ok(Agent {
             engine: Arc::new(Engine {
                 session_id: self.session_id,
+                session: self.session_store.map(SessionLink::new),
                 id,
                 name,
                 instructions,

@@ -2,10 +2,11 @@
 
 use std::io::{self, BufRead, IsTerminal};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use praisonai::{Agent, LlmConfig};
+use praisonai::{Agent, FileSessionStore, LlmConfig};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -29,15 +30,21 @@ const HELP: &str = "Commands:
 pub async fn run(
     config: LlmConfig,
     instructions: Option<String>,
+    session: Option<String>,
     verbose: bool,
 ) -> Result<ExitCode> {
-    let agent = Agent::new()
+    let mut builder = Agent::new()
         .name("assistant")
         .instructions(instructions.unwrap_or_else(|| {
             "You are a helpful AI assistant. Be concise and helpful.".to_string()
         }))
-        .llm_config(config)
-        .build()?;
+        .llm_config(config);
+    if let Some(session_id) = session {
+        builder = builder
+            .session_id(session_id)
+            .session_store(Arc::new(FileSessionStore::new()));
+    }
+    let agent = builder.build()?;
 
     let interactive = io::stdin().is_terminal();
     if interactive {

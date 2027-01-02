@@ -80,6 +80,10 @@ enum Commands {
         /// System instructions
         #[arg(short, long)]
         instructions: Option<String>,
+
+        /// Persist and resume conversation history under this session ID
+        #[arg(long)]
+        session: Option<String>,
     },
 
     /// Run a workflow from YAML file
@@ -167,9 +171,17 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             request_timeout,
             action,
         }) => commands::jobs::run(&base_url, request_timeout, action).await?,
-        Some(Commands::Chat { instructions }) => {
-            return commands::chat::run(model.llm_config(verbose).await?, instructions, verbose)
-                .await
+        Some(Commands::Chat {
+            instructions,
+            session,
+        }) => {
+            return commands::chat::run(
+                model.llm_config(verbose).await?,
+                instructions,
+                session,
+                verbose,
+            )
+            .await
         }
         Some(Commands::Run { file }) => {
             commands::run::run(file, model.llm_config(verbose).await?, verbose).await?
