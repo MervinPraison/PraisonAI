@@ -125,11 +125,16 @@ class _RedisLease:
             raise
 
     async def _recover_own_lease(self, ttl_ms: int) -> bool:
-        """Whether Redis already holds this lease's token from an errored SET."""
+        """Atomically extend our own token after an errored SET.
+
+        Only the Lua compare-and-PEXPIRE authorizes recovery: the non-atomic
+        GET/SET fallback in ``_renew_remote`` must never let a turn start.
+        """
         try:
-            if await self._lock._client.get(self._redis_key) != self._token:
-                return False
-            return await self._lock._renew_remote(self._redis_key, self._token, ttl_ms)
+            result = await self._lock._client.eval(
+                self._lock._RENEW_LUA, 1, self._redis_key, self._token, ttl_ms
+            )
+            return bool(int(result or 0))
         except Exception:  # treat as an ordinary contention round; retry SET
             return False
 

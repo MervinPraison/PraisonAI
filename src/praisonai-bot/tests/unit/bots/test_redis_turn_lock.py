@@ -941,3 +941,86 @@ async def test_fail_closed_schedule_append_discarded_after_reset():
     await asyncio.wait_for(asyncio.gather(*tasks), timeout=1.0)
 
     assert manager._read_exported_history(key) == []
+
+
+@pytest.mark.asyncio
+async def test_recover_own_lease_requires_atomic_eval():
+    redis = FakeRedis()
+    lock = RedisTurnLock(redis, ttl=5.0)
+    lease = lock.get("k")
+    key = lease._redis_key
+
+    assert await lease._recover_own_lease(1000) is False
+    redis.store[key] = lease._token
+    redis._expiry[key] = redis._clock() + 5
+    assert await lease._recover_own_lease(1000) is True
+
+    class NoEvalRedis:
+        store = {key: lease._token}
+
+        async def eval(self, *args):
+            raise RuntimeError("EVAL unavailable")
+
+    noeval_lease = RedisTurnLock(NoEvalRedis(), ttl=5.0).get("k")
+    assert await noeval_lease._recover_own_lease(1000) is False
+
+
+@pytest.mark.asyncio
+async def test_append_discarded_when_reset_during_acquisition():
+    manager = BotSessionManager(platform="telegram")
+    key = manager._storage_key("user-1")
+
+    class ResetOnEnterLock:
+        def get(self, _key):
+            return self
+
+        async def __aenter__(self):
+            manager.reset("user-1")
+            return self
+
+        async def __aexit__(self, *exc):
+            return None
+
+    manager._locks = ResetOnEnterLock()
+    await manager._append_delivered_exchange(key, "question", "reply")
+    assert manager._read_exported_history(key) == []
+
+
+@pytest.mark.asyncio
+async def test_refused_appends_preserve_order_while_worker_recovers():
+    class FailOnceRedis(FakeRedis):
+        def __init__(self):
+            super().__init__()
+            self.fail = True
+
+        async def set(self, key, value, nx=False, px=None):
+            if self.fail:
+                self.fail = False
+                raise RuntimeError("redis down")
+            return await super().set(key, value, nx=nx, px=px)
+
+    lock = RedisTurnLock(
+        FailOnceRedis(),
+        ttl=5.0,
+        poll_interval=0.001,
+        degrade_mode="fail_closed",
+        fail_closed_wait=0.0,
+    )
+    manager = BotSessionManager(platform="telegram", turn_lock_map=lock)
+    manager._APPEND_RETRY_INITIAL_SECONDS = 0.01
+    manager._APPEND_RETRY_MAX_SECONDS = 0.01
+    key = manager._storage_key("user-1")
+
+    await manager._append_delivered_exchange(key, "older", "old-reply")
+    assert manager._pending_append_tasks
+    tasks = list(manager._pending_append_tasks)
+    await manager._append_delivered_exchange(key, "newer", "new-reply")
+    await asyncio.wait_for(asyncio.gather(*tasks), timeout=1.0)
+
+    history = manager._read_exported_history(key)
+    assert [row["content"] for row in history] == [
+        "older",
+        "old-reply",
+        "newer",
+        "new-reply",
+    ]
