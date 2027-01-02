@@ -78,3 +78,11 @@ def test_other_checks_do_not_read_the_file_option(folders, check):
     folders.write("file")
     result = run(SimpleNamespace(config_file=str(folders.places["file"])))
     assert (result.message, result.status.value, folders.seen) == (message, status, [])
+
+
+@pytest.mark.parametrize("check", CHECKS)
+def test_the_default_places_are_named_once(folders, monkeypatch, check):
+    folders.write("file")
+    monkeypatch.setattr(checks, "_default_gateway_config_path", lambda: str(folders.places["file"]))
+    CHECKS[check][0](SimpleNamespace(config_file=None))
+    assert folders.seen == [str(folders.places["file"])]

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import time
-from typing import List, Optional
+from typing import Optional
 
 from ..models import CheckResult, CheckStatus, CheckCategory, CheckSeverity, DoctorConfig
 from ..registry import register_check
@@ -18,6 +18,22 @@ from ._wrapper_checks import (
     bots_config_schema as _bots_config_schema,
     load_bot_yaml,
 )
+
+
+def _default_gateway_config_path() -> Optional[str]:
+    """The gateway or bot config in the usual places, or None."""
+    from praisonai_code.cli._paths import resolve_bot_config_path
+
+    for path in (resolve_bot_config_path("gateway.yaml"), resolve_bot_config_path("bot.yaml"), "bot.yaml"):
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def _find_gateway_config_path(config: DoctorConfig) -> Optional[str]:
+    """The config given with ``--file`` when it exists, else the default one."""
+    path = getattr(config, "config_file", None)
+    return path if path and os.path.exists(path) else _default_gateway_config_path()
 
 
 @register_check(
@@ -37,27 +53,7 @@ def check_gateway_config_validation(config: DoctorConfig) -> CheckResult:
     if skipped:
         return skipped
     
-    # Check multiple possible config locations
-    config_paths = []
-    if hasattr(config, 'config_file') and config.config_file:
-        config_paths.append(config.config_file)
-    
-    # Check common locations
-    from praisonai_code.cli._paths import resolve_bot_config_path
-    config_paths.extend([
-        resolve_bot_config_path("gateway.yaml"),
-        resolve_bot_config_path("bot.yaml"),
-        "gateway.yaml",
-        "bot.yaml",
-    ])
-    
-    # Find first existing config
-    config_path = None
-    for path in config_paths:
-        if os.path.exists(path):
-            config_path = path
-            break
-            
+    config_path = _find_gateway_config_path(config)
     if not config_path:
         return CheckResult(
             id="gateway_config_validation",
@@ -126,14 +122,7 @@ def check_gateway_security(config: DoctorConfig) -> CheckResult:
     if skipped:
         return skipped
     
-    # Find config file
-    from praisonai_code.cli._paths import resolve_bot_config_path
-    config_path = None
-    for path in [resolve_bot_config_path("gateway.yaml"), resolve_bot_config_path("bot.yaml"), "gateway.yaml", "bot.yaml"]:
-        if os.path.exists(path):
-            config_path = path
-            break
-            
+    config_path = _default_gateway_config_path()
     if not config_path:
         return CheckResult(
             id="gateway_security",
@@ -262,14 +251,7 @@ def check_gateway_config_migration(config: DoctorConfig) -> CheckResult:
     if skipped:
         return skipped
     
-    # Find config file
-    from praisonai_code.cli._paths import resolve_bot_config_path
-    config_path = None
-    for path in [resolve_bot_config_path("gateway.yaml"), resolve_bot_config_path("bot.yaml"), "gateway.yaml", "bot.yaml"]:
-        if os.path.exists(path):
-            config_path = path
-            break
-            
+    config_path = _default_gateway_config_path()
     if not config_path:
         return CheckResult(
             id="gateway_config_migration",
@@ -353,14 +335,7 @@ def check_gateway_env_substitution(config: DoctorConfig) -> CheckResult:
     if skipped:
         return skipped
     
-    # Find config file
-    from praisonai_code.cli._paths import resolve_bot_config_path
-    config_path = None
-    for path in [resolve_bot_config_path("gateway.yaml"), resolve_bot_config_path("bot.yaml"), "gateway.yaml", "bot.yaml"]:
-        if os.path.exists(path):
-            config_path = path
-            break
-            
+    config_path = _default_gateway_config_path()
     if not config_path:
         return CheckResult(
             id="gateway_env_substitution",
@@ -441,27 +416,6 @@ def check_gateway_env_substitution(config: DoctorConfig) -> CheckResult:
             remediation="Check config file access",
             duration_ms=(time.time() - start) * 1000,
         )
-
-
-def _find_gateway_config_path(config: DoctorConfig) -> Optional[str]:
-    """Resolve gateway/bot config path, honouring ``--file`` first."""
-    config_paths: List[str] = []
-    if getattr(config, "config_file", None):
-        config_paths.append(config.config_file)
-
-    from praisonai_code.cli._paths import resolve_bot_config_path
-
-    config_paths.extend([
-        resolve_bot_config_path("gateway.yaml"),
-        resolve_bot_config_path("bot.yaml"),
-        "gateway.yaml",
-        "bot.yaml",
-    ])
-
-    for path in config_paths:
-        if path and os.path.exists(path):
-            return path
-    return None
 
 
 @register_check(
