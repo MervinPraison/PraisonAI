@@ -8,9 +8,13 @@ kept here as a thin deprecated subclass of :class:`LocalAgent`, and
 """
 
 import logging
+import subprocess  # noqa: F401 - patched as managed_local.subprocess
 import warnings
 from typing import Any, Callable, Dict, Optional
 
+# Names this module had before the implementation moved to local_agent.
+from ._managed_base import ManagedBackendBase, caller_loop  # noqa: F401
+from ._tool_aliases import TOOL_ALIAS_MAP  # noqa: F401
 from .local_agent import (
     LocalAgent,
     LocalAgentConfig,

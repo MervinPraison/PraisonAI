@@ -1367,3 +1367,12 @@ class LocalAgent(ManagedBackendBase):
                 self._compute_instance_id,
             )
             self._compute_instance_id = None
+
+
+def __getattr__(name):
+    # Older names that were importable from this module.
+    if name in ('LocalManagedAgent', 'LocalManagedConfig'):
+        from . import managed_local
+
+        return getattr(managed_local, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
