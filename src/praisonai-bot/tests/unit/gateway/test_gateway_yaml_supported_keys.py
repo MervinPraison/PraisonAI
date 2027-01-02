@@ -119,3 +119,26 @@ async def test_log_level_is_set_at_the_start(monkeypatch, tmp_path):
         assert bot_logger.level == logging.ERROR
     finally:
         bot_logger.setLevel(before)
+
+
+def test_ignored_logging_keys_are_named(monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    with caplog.at_level(logging.WARNING, logger="praisonai_bot.gateway.server"):
+        WebSocketGateway()._apply_gateway_section(
+            {"logging": {"file": "/tmp/g.log", "format": "json"}}
+        )
+    assert "gateway.logging.file, gateway.logging.format" in caplog.text
+
+
+def test_logging_level_alone_is_not_warned_about(monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    bot_logger = logging.getLogger("praisonai_bot")
+    before = bot_logger.level
+    try:
+        with caplog.at_level(logging.WARNING, logger="praisonai_bot.gateway.server"):
+            WebSocketGateway()._apply_gateway_section({"logging": {"level": "error"}})
+        assert "no effect" not in caplog.text
+    finally:
+        bot_logger.setLevel(before)

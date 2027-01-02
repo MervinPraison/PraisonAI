@@ -962,6 +962,11 @@ def build_admission_gate(
             ceiling = -1  # non-int → let the policy raise the precise error
         no_ceiling = max_concurrent_runs in (None, 0, "0") or ceiling == 0
         if no_ceiling:
+            if max_concurrent_runs_per_scope not in (None, 0, "0"):
+                logger.warning(
+                    "max_concurrent_runs_per_scope has no effect without "
+                    "max_concurrent_runs; set both"
+                )
             # No concurrency ceiling: build a resource-only gate when a
             # resource policy is supplied, else no gate (legacy behaviour).
             if any(p is not None for p in (resource_policy, rate_limit_policy, estop)):
