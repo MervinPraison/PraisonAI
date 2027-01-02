@@ -59,3 +59,21 @@ def test_recent_marker_within_window_suppresses():
     det.record_action("poll", {"i": 2}, "stuck", True)
 
     assert det._check_no_progress() is False
+
+
+def test_progress_expires_by_action_order_even_in_the_same_clock_tick(monkeypatch):
+    from types import SimpleNamespace
+
+    from praisonaiagents.escalation import doom_loop
+
+    monkeypatch.setattr(doom_loop, "time", SimpleNamespace(time=lambda: 100.0))
+    detector = _make_detector(steps=3)
+    detector.record_action("setup", {}, "ready", True)
+    detector.mark_progress("during first poll")
+    for index in range(3):
+        detector.record_action("poll", {"index": index}, "waiting", True)
+    assert not detector.is_doom_loop()
+
+    # Progress during the first poll is outside the last three polls now.
+    detector.record_action("poll", {"index": 3}, "waiting", True)
+    assert detector.get_loop_type() == doom_loop.DoomLoopType.NO_PROGRESS
