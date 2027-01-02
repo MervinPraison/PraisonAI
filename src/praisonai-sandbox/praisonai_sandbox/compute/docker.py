@@ -15,7 +15,6 @@ from ._sync_base import (
     limit_argv,
     timed_out,
 )
-import asyncio
 import contextlib
 import json
 import logging
@@ -178,11 +177,6 @@ class DockerCompute(SyncComputeProvider):
             return True
         except Exception:
             return False
-
-    async def provision(self, config) -> Any:
-        loop = asyncio.get_running_loop()
-        info = await self._offload(self._provision_sync, config)
-        return info
 
     def _provision_sync(self, config) -> Any:
         from praisonaiagents.managed.protocols import (
@@ -429,10 +423,6 @@ class DockerCompute(SyncComputeProvider):
             logger.info("[docker_compute] pruned %d capture(s)", len(pruned))
         return pruned
 
-    async def shutdown(self, instance_id: str) -> None:
-        loop = asyncio.get_running_loop()
-        await self._offload(self._shutdown_sync, instance_id)
-
     def _find_container(self, instance_id: str):
         """Look up a container by name, for instances this process didn't start.
 
@@ -503,14 +493,6 @@ class DockerCompute(SyncComputeProvider):
                 status=InstanceStatus.ERROR,
                 provider="docker",
             )
-
-    async def execute(
-        self,
-        instance_id: str,
-        command: str,
-        timeout: int = 300,
-    ) -> Dict[str, Any]:
-        return await self._offload(self._execute_sync, instance_id, command, timeout)
 
     def _execute_sync(
         self, instance_id: str, command: str, timeout: int,
@@ -675,7 +657,6 @@ class DockerCompute(SyncComputeProvider):
             return found
 
         try:
-            loop = asyncio.get_running_loop()
             return await self._offload(_list_sync)
         except Exception as exc:
             logger.debug("[docker_compute] list_instances failed: %s", exc)

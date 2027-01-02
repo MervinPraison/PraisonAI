@@ -103,6 +103,12 @@ class SyncComputeProvider:
     async def shutdown(self, instance_id: str) -> None:
         return await self._offload(self._shutdown_sync, instance_id)
 
+    async def get_status(self, instance_id: str) -> Any:
+        return await self._offload(self._get_status_sync, instance_id)
+
+    async def list_instances(self) -> List[Any]:
+        return await self._offload(self._list_instances_sync)
+
     async def upload_file(
         self, instance_id: str, local_path: str, remote_path: str
     ) -> bool:
@@ -138,3 +144,41 @@ class SyncComputeProvider:
         raise NotImplementedError(
             f"{type(self).__name__} does not support downloading files"
         )
+
+    # ── status, from the instances this provider keeps in ``_sandboxes`` ─────
+    def _is_running(self, info: Dict[str, Any]) -> Optional[bool]:
+        """Ask the vendor whether this sandbox runs; None when it cannot be told."""
+        return True
+
+    def _instance_info(self, instance_id: str, info: Dict[str, Any], running: bool) -> Any:
+        from praisonaiagents.managed.protocols import InstanceInfo, InstanceStatus
+
+        return InstanceInfo(
+            instance_id=instance_id,
+            status=InstanceStatus.RUNNING if running else InstanceStatus.STOPPED,
+            endpoint=f"{self.provider_name}://{info['sandbox_id']}",
+            provider=self.provider_name,
+            created_at=info.get("created_at", 0),
+        )
+
+    def _get_status_sync(self, instance_id: str) -> Any:
+        from praisonaiagents.managed.protocols import InstanceInfo, InstanceStatus
+
+        info = self._sandboxes.get(instance_id)
+        if not info:
+            return InstanceInfo(
+                instance_id=instance_id,
+                status=InstanceStatus.STOPPED,
+                provider=self.provider_name,
+            )
+        # Unknown counts as running: a sandbox that may still cost money is not
+        # reported as gone.
+        return self._instance_info(instance_id, info, self._is_running(info) is not False)
+
+    def _list_instances_sync(self) -> List[Any]:
+        # A copy: this runs in a thread, and provision or shutdown may change the dict.
+        return [
+            self._instance_info(instance_id, info, True)
+            for instance_id, info in list(self._sandboxes.items())
+            if self._is_running(info) is True
+        ]

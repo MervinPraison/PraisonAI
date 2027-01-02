@@ -277,11 +277,6 @@ class TenkiCompute(SyncComputeProvider):
             return True
         return info["sandbox"].state == "RUNNING"
 
-    async def get_status(self, instance_id: str) -> Any:
-        import asyncio
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._get_status_sync, instance_id)
-
     def _get_status_sync(self, instance_id: str) -> Any:
         from praisonaiagents.managed.protocols import InstanceInfo, InstanceStatus
 
@@ -356,11 +351,6 @@ class TenkiCompute(SyncComputeProvider):
             except Exception as e:
                 logger.error("[tenki_compute] download failed: %s", e)
                 return False
-
-    async def list_instances(self) -> List[Any]:
-        import asyncio
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._list_instances_sync)
 
     def _list_instances_sync(self) -> List[Any]:
         from praisonaiagents.managed.protocols import InstanceInfo, InstanceStatus

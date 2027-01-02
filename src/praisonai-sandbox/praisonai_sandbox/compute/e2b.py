@@ -12,7 +12,7 @@ import logging
 import os
 import time
 import uuid
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
 
@@ -103,11 +103,6 @@ class E2BCompute(SyncComputeProvider):
             created_at=time.time(),
         )
 
-    async def shutdown(self, instance_id: str) -> None:
-        import asyncio
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._shutdown_sync, instance_id)
-
     def _shutdown_sync(self, instance_id: str) -> None:
         info = self._sandboxes.pop(instance_id, None)
         if info:
@@ -117,29 +112,11 @@ class E2BCompute(SyncComputeProvider):
                 logger.warning("[e2b_compute] shutdown error: %s", e)
             logger.info("[e2b_compute] shutdown: %s", instance_id)
 
-    async def get_status(self, instance_id: str) -> Any:
-        from praisonaiagents.managed.protocols import InstanceInfo, InstanceStatus
-
-        info = self._sandboxes.get(instance_id)
-        if not info:
-            return InstanceInfo(
-                instance_id=instance_id,
-                status=InstanceStatus.STOPPED,
-                provider="e2b",
-            )
+    def _is_running(self, info: Dict[str, Any]) -> bool:
         try:
-            running = info["sandbox"].is_running()
+            return bool(info["sandbox"].is_running())
         except Exception:
-            running = False
-
-        return InstanceInfo(
-            instance_id=instance_id,
-            status=InstanceStatus.RUNNING if running else InstanceStatus.STOPPED,
-            endpoint=f"e2b://{info['sandbox_id']}",
-            provider="e2b",
-            created_at=info.get("created_at", 0),
-        )
-
+            return False
 
     def _execute_sync(
         self, instance_id: str, command: str, timeout: int,
@@ -202,25 +179,6 @@ class E2BCompute(SyncComputeProvider):
         except Exception as e:
             logger.error("[e2b_compute] download failed: %s", e)
             return False
-
-    async def list_instances(self) -> List[Any]:
-        from praisonaiagents.managed.protocols import InstanceInfo, InstanceStatus
-
-        result = []
-        for iid, info in self._sandboxes.items():
-            try:
-                running = info["sandbox"].is_running()
-            except Exception:
-                running = False
-            if running:
-                result.append(InstanceInfo(
-                    instance_id=iid,
-                    status=InstanceStatus.RUNNING,
-                    endpoint=f"e2b://{info['sandbox_id']}",
-                    provider="e2b",
-                    created_at=info.get("created_at", 0),
-                ))
-        return result
 
     def _install_packages_sync(self, sandbox, packages: Dict[str, list]) -> None:
         pip_pkgs = packages.get("pip", [])

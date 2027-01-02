@@ -12,7 +12,7 @@ import logging
 import os
 import time
 import uuid
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
 
@@ -124,11 +124,6 @@ class DaytonaCompute(SyncComputeProvider):
             created_at=time.time(),
         )
 
-    async def shutdown(self, instance_id: str) -> None:
-        import asyncio
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._shutdown_sync, instance_id)
-
     def _shutdown_sync(self, instance_id: str) -> None:
         info = self._sandboxes.pop(instance_id, None)
         if info:
@@ -137,25 +132,6 @@ class DaytonaCompute(SyncComputeProvider):
             except Exception as e:
                 logger.warning("[daytona_compute] shutdown error: %s", e)
             logger.info("[daytona_compute] shutdown: %s", instance_id)
-
-    async def get_status(self, instance_id: str) -> Any:
-        from praisonaiagents.managed.protocols import InstanceInfo, InstanceStatus
-
-        info = self._sandboxes.get(instance_id)
-        if not info:
-            return InstanceInfo(
-                instance_id=instance_id,
-                status=InstanceStatus.STOPPED,
-                provider="daytona",
-            )
-        return InstanceInfo(
-            instance_id=instance_id,
-            status=InstanceStatus.RUNNING,
-            endpoint=f"daytona://{info['sandbox_id']}",
-            provider="daytona",
-            created_at=info.get("created_at", 0),
-        )
-
 
     def _execute_sync(
         self, instance_id: str, command: str, timeout: int,
@@ -205,20 +181,6 @@ class DaytonaCompute(SyncComputeProvider):
         except Exception as e:
             logger.error("[daytona_compute] download failed: %s", e)
             return False
-
-    async def list_instances(self) -> List[Any]:
-        from praisonaiagents.managed.protocols import InstanceInfo, InstanceStatus
-
-        result = []
-        for iid, info in self._sandboxes.items():
-            result.append(InstanceInfo(
-                instance_id=iid,
-                status=InstanceStatus.RUNNING,
-                endpoint=f"daytona://{info['sandbox_id']}",
-                provider="daytona",
-                created_at=info.get("created_at", 0),
-            ))
-        return result
 
     def _install_packages_sync(self, sandbox, packages: Dict[str, list]) -> None:
         pip_pkgs = packages.get("pip", [])
