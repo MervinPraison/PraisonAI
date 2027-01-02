@@ -16,9 +16,12 @@ work and adds zero overhead.
 """
 
 import asyncio
+import logging
 import os
 from dataclasses import dataclass, field
 from typing import List, Optional
+
+logger = logging.getLogger(__name__)
 
 
 def _truthy(value: str) -> bool:
@@ -431,3 +434,63 @@ class SessionCheckpointManager:
             f"across {len(files)} file(s)"
         )
         return "\n".join(lines)
+
+
+def open_turn_checkpoints(
+    store: object, *, workspace: Optional[str], verbose: bool, session_id: str
+) -> Optional[SessionCheckpointManager]:
+    """The checkpoint manager of an interactive session, or None when it is off or fails.
+
+    ``/undo`` and ``/revert`` roll back the files of *workspace* and the messages of
+    *store* together. On by default; ``checkpoints.auto: false`` or
+    ``PRAISONAI_CHECKPOINTS=off`` turns it off.
+    """
+    try:
+        config = None
+        try:
+            from ..configuration.resolver import resolve_config
+
+            config = resolve_config().extra
+        except Exception:
+            pass
+        manager = SessionCheckpointManager.from_config(
+            workspace_dir=os.environ.get("PRAISONAI_WORKSPACE") or workspace or os.getcwd(),
+            config=config,
+            verbose=verbose,
+            session_store=store,
+            session_id=session_id,
+            default=True,
+        )
+        if not manager.enabled:
+            return None
+        manager.checkpoint_turn("session start")
+        return manager
+    except Exception as exc:  # pragma: no cover - never break the session
+        logger.debug("Session checkpoints unavailable: %s", exc)
+        return None
+
+
+class TurnCheckpoints:
+    """The checkpoint methods that the interactive screens share."""
+
+    _checkpoints: Optional[SessionCheckpointManager] = None  # built on first use
+    _checkpoints_ready: bool = False
+
+    def _open_checkpoints(self) -> Optional[SessionCheckpointManager]:
+        raise NotImplementedError
+
+    def _get_checkpoints(self) -> Optional[SessionCheckpointManager]:
+        """Open the manager on the first call; ``None`` is kept and not retried."""
+        if not self._checkpoints_ready:
+            self._checkpoints_ready = True
+            self._checkpoints = self._open_checkpoints()
+        return self._checkpoints
+
+    def _checkpoint_turn(self, label: str) -> None:
+        """Record a pre-turn checkpoint so the revert timeline exists."""
+        checkpoints = self._get_checkpoints()
+        if checkpoints is not None:
+            try:
+                checkpoints.checkpoint_turn(label)
+            except Exception:  # pragma: no cover - never break a turn
+                pass

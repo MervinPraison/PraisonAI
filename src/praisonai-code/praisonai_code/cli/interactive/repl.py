@@ -9,6 +9,7 @@ import logging
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
+from ..features.session_checkpoints import TurnCheckpoints, open_turn_checkpoints
 from .praison_io import PraisonIO, IOConfig
 
 logger = logging.getLogger(__name__)
@@ -126,7 +127,7 @@ class _InMemoryConversationStore:
             pass
 
 
-class InteractiveREPL:
+class InteractiveREPL(TurnCheckpoints):
     """
     Interactive REPL for PraisonAI chat.
     
@@ -149,71 +150,22 @@ class InteractiveREPL:
         self._session_id: Optional[str] = None
         self._registry = None  # Unified command registry (lazy)
         self._pending_context: List[str] = []  # `!!cmd` output for next turn
-        self._checkpoints = None  # SessionCheckpointManager (lazy)
-        self._checkpoints_ready = False
         
         # Setup commands
         self.io.add_commands(DEFAULT_COMMANDS)
 
-    def _get_checkpoints(self):
-        """Lazily build the coherent turn-checkpoint manager for this session.
-
-        Binds ``SessionCheckpointManager`` to a view over the REPL's in-memory
-        conversation history so ``/undo`` and ``/revert`` roll back **files and
-        chat history together** — the same engine the legacy REPL uses, now on
-        the default path. Enabled by default for interactive runs (``default``
-        ``True``); opt out with ``checkpoints.auto: false`` or
-        ``PRAISONAI_CHECKPOINTS=off``. Degrades to ``None`` on any failure so a
-        checkpoint problem never breaks the REPL.
-        """
-        if self._checkpoints_ready:
-            return self._checkpoints
-        self._checkpoints_ready = True
-        try:
-            import os
-
-            from ..features.session_checkpoints import SessionCheckpointManager
-
-            config = None
-            try:
-                from ..configuration.resolver import resolve_config
-
-                config = resolve_config().extra
-            except Exception:
-                config = None
-
-            store = _InMemoryConversationStore(
-                self._conversation_history,
-                agent_provider=lambda: self._agent,
-            )
-            mgr = SessionCheckpointManager.from_config(
-                workspace_dir=(
-                    os.environ.get("PRAISONAI_WORKSPACE")
-                    or self.config.workspace
-                    or os.getcwd()
-                ),
-                config=config,
-                verbose=self.config.verbose,
-                session_store=store,
-                session_id=self._session_id or "repl",
-                default=True,
-            )
-            if mgr.enabled:
-                mgr.checkpoint_turn("session start")
-                self._checkpoints = mgr
-        except Exception as exc:  # pragma: no cover - defensive
-            logger.debug("Session checkpoints unavailable: %s", exc)
-            self._checkpoints = None
-        return self._checkpoints
-
-    def _checkpoint_turn(self, label: str) -> None:
-        """Record a pre-turn checkpoint so the revert timeline exists."""
-        ckpt = self._get_checkpoints()
-        if ckpt is not None:
-            try:
-                ckpt.checkpoint_turn(label)
-            except Exception:  # pragma: no cover - never break a turn
-                pass
+    def _open_checkpoints(self):
+        """Checkpoints over this REPL's files and in-memory conversation history."""
+        store = _InMemoryConversationStore(
+            self._conversation_history,
+            agent_provider=lambda: self._agent,
+        )
+        return open_turn_checkpoints(
+            store,
+            workspace=self.config.workspace,
+            verbose=self.config.verbose,
+            session_id=self._session_id or "repl",
+        )
 
     def _handle_undo(self) -> None:
         """/undo — roll files + conversation back to the previous turn."""
