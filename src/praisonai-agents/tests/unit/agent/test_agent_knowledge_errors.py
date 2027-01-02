@@ -12,6 +12,7 @@ from praisonaiagents import Agent
 
 @pytest.fixture
 def isolated_cwd(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     return tmp_path
 
@@ -137,3 +138,135 @@ def test_url_source_keeps_existing_warning_behavior(isolated_cwd, monkeypatch):
 
     assert agent._knowledge_errors == {}
     assert agent._knowledge_processed is True
+
+
+def test_non_string_sources_are_bounded_and_hashable(isolated_cwd, monkeypatch):
+    import praisonaiagents.knowledge.indexing as indexing
+
+    monkeypatch.setattr(indexing, "index_source", lambda *a, **k: None)
+    agent = Agent(
+        name="s", instructions="Answer from the documents.",
+        model="gpt-4o-mini", knowledge=[{"path": "a.md"}, isolated_cwd / "missing.md"],
+    )
+    monkeypatch.setattr(
+        agent, "_get_knowledge_context",
+        lambda query, use_rag=False: ("Relevant text", None),
+    )
+
+    agent._ensure_knowledge_processed()
+    assert agent._knowledge_errors
+    assert all(
+        isinstance(key, str) and len(key) <= 120
+        for key in agent._knowledge_errors
+    )
+    prompt = agent._add_knowledge_context("question", "question")
+    assert "[Not loaded:" in prompt
+    assert "Relevant text" in prompt
+
+
+def test_huge_raw_text_failure_does_not_inflate_prompt(isolated_cwd, monkeypatch):
+    import praisonaiagents.knowledge.indexing as indexing
+
+    def fake_index_source(knowledge, source, scope, stored):
+        if len(source) > 1000:
+            raise ConnectionError("vector store unreachable")
+        return None
+
+    monkeypatch.setattr(indexing, "index_source", fake_index_source)
+    huge = "x" * 640_000
+    agent = Agent(
+        name="s", instructions="Answer from the documents.",
+        model="gpt-4o-mini", knowledge=[huge],
+    )
+    monkeypatch.setattr(
+        agent, "_get_knowledge_context",
+        lambda query, use_rag=False: ("Relevant text", None),
+    )
+
+    agent._ensure_knowledge_processed()
+    prompt = agent._add_knowledge_context("question", "question")
+    assert "[Not loaded: raw text (" in prompt
+    assert len(prompt) < 1000
+    assert huge not in prompt
+
+
+def test_indexer_internal_failure_is_reported_and_retried(isolated_cwd, monkeypatch):
+    import praisonaiagents.knowledge.indexing as indexing
+
+    (isolated_cwd / "doc.md").write_text("Refund window is 14 days.")
+    calls = []
+
+    def fake_index_source(knowledge, source, scope, stored):
+        calls.append(source)
+        if len(calls) == 1:
+            return "Ingestion failed"
+        stored[source] = [object()]
+        return None
+
+    monkeypatch.setattr(indexing, "index_source", fake_index_source)
+    agent = Agent(
+        name="s", instructions="Answer from the documents.",
+        model="gpt-4o-mini", knowledge=["doc.md"],
+    )
+    monkeypatch.setattr(Agent, "_KNOWLEDGE_RETRY_SECONDS", 0.01)
+
+    agent._ensure_knowledge_processed()
+    assert agent._knowledge_errors["doc.md"] == "IngestionError: Ingestion failed"
+    assert agent._knowledge_processed is False
+
+    time.sleep(0.02)
+    agent._ensure_knowledge_processed()
+    assert agent._knowledge_errors == {}
+    assert agent._knowledge_processed is True
+
+
+def test_retry_does_not_duplicate_successful_sources(isolated_cwd, monkeypatch):
+    import praisonaiagents.knowledge.indexing as indexing
+
+    (isolated_cwd / "ok.md").write_text("Shipping takes 3 days.")
+    calls = []
+
+    def fake_index_source(knowledge, source, scope, stored):
+        calls.append(source)
+        if source == "missing.md":
+            raise FileNotFoundError("File not found: missing.md")
+        stored.setdefault(source, []).append(object())
+
+    monkeypatch.setattr(indexing, "index_source", fake_index_source)
+    agent = Agent(
+        name="s", instructions="Answer from the documents.",
+        model="gpt-4o-mini", knowledge=["ok.md", "missing.md"],
+    )
+    monkeypatch.setattr(Agent, "_KNOWLEDGE_RETRY_SECONDS", 0.01)
+
+    agent._ensure_knowledge_processed()
+    assert calls == ["ok.md"]
+    time.sleep(0.02)
+    agent._ensure_knowledge_processed()
+    assert calls == ["ok.md"]  # only the failed source is retried, via stored/completed
+
+
+def test_chat_with_context_notice(isolated_cwd, monkeypatch):
+    from praisonaiagents.rag import ContextPack
+
+    agent = Agent(name="s", instructions="Answer.", model="gpt-4o-mini")
+    pack = ContextPack(
+        context="A passage",
+        citations=[],
+        metadata={
+            "knowledge_errors": {
+                "polcy.md": "FileNotFoundError: File not found: polcy.md"
+            }
+        },
+    )
+    captured = {}
+    monkeypatch.setattr(
+        agent, "_validate_input_with_guardrail",
+        lambda text: (captured.setdefault("text", text), True, None),
+    )
+    monkeypatch.setattr(agent, "chat", lambda message, **kwargs: "answer")
+
+    assert agent.chat_with_context("question", pack, citations_mode="none") == "answer"
+    assert "A passage" in captured["text"]
+    assert "[Not loaded: polcy.md." in captured["text"]
+    assert "Say so if the answer depends on them.]" in captured["text"]
