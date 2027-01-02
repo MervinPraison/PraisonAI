@@ -5325,6 +5325,51 @@ class AgentTeam(SpawnAnnounceProtocol):
             }
         )
 
+    def _register_spawn(
+        self,
+        agent: Agent,
+        task: Any,
+        completion_callback: Optional[Callable[[SubAgentCompletionEvent], Any]],
+        metadata: Optional[Dict[str, Any]]
+    ) -> SpawnedSubAgent:
+        """Record a new sub-agent and publish its spawn. The caller holds ``_spawn_lock``."""
+        # Create unique IDs. agent_id keys self._spawned_agents, so retry on
+        # the (rare) truncated-UUID collision rather than silently clobbering
+        # an existing spawn record - the same guard the endpoint-path
+        # generator uses.
+        agent_id = f"{self._team_id}_{str(uuid.uuid4())[:8]}"
+        while agent_id in self._spawned_agents:
+            agent_id = f"{self._team_id}_{str(uuid.uuid4())[:8]}"
+        task_id = f"task_{str(uuid.uuid4())[:8]}"
+        
+        # Ensure event bus is initialized
+        if self._event_bus is None:
+            self._event_bus = EventBus()
+            # Subscribe to completion events for this team
+            self._event_bus.subscribe(
+                self._handle_sub_agent_completion, 
+                [EventType.SUBAGENT_COMPLETED.value, EventType.SUBAGENT_ERROR.value]
+            )
+        
+        # Create spawned agent record
+        spawned = SpawnedSubAgent(
+            agent_id=agent_id,
+            task_id=task_id,
+            agent=agent,
+            task=task,
+            spawn_time=time.time(),
+            parent_id=self._team_id,
+            metadata=metadata or {}
+        )
+        
+        # Store spawn record and callback
+        self._spawned_agents[agent_id] = spawned
+        if completion_callback:
+            self._completion_callbacks[agent_id] = completion_callback
+        
+        self._publish_spawned(spawned)
+        return spawned
+
     def spawn_sub_agent(
         self,
         agent: Agent,
@@ -5342,41 +5387,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         This method is safe to call from sync contexts only.
         """
         with self._spawn_lock:
-            # Create unique IDs. agent_id keys self._spawned_agents, so retry on
-            # the (rare) truncated-UUID collision rather than silently clobbering
-            # an existing spawn record - the same guard the endpoint-path
-            # generator uses.
-            agent_id = f"{self._team_id}_{str(uuid.uuid4())[:8]}"
-            while agent_id in self._spawned_agents:
-                agent_id = f"{self._team_id}_{str(uuid.uuid4())[:8]}"
-            task_id = f"task_{str(uuid.uuid4())[:8]}"
-            
-            # Ensure event bus is initialized
-            if self._event_bus is None:
-                self._event_bus = EventBus()
-                # Subscribe to completion events for this team
-                self._event_bus.subscribe(
-                    self._handle_sub_agent_completion, 
-                    [EventType.SUBAGENT_COMPLETED.value, EventType.SUBAGENT_ERROR.value]
-                )
-            
-            # Create spawned agent record
-            spawned = SpawnedSubAgent(
-                agent_id=agent_id,
-                task_id=task_id,
-                agent=agent,
-                task=task,
-                spawn_time=time.time(),
-                parent_id=self._team_id,
-                metadata=metadata or {}
-            )
-            
-            # Store spawn record and callback
-            self._spawned_agents[agent_id] = spawned
-            if completion_callback:
-                self._completion_callbacks[agent_id] = completion_callback
-            
-            self._publish_spawned(spawned)
+            spawned = self._register_spawn(agent, task, completion_callback, metadata)
+            agent_id, task_id = spawned.agent_id, spawned.task_id
 
             # Start the sub-agent asynchronously
             import threading
@@ -5399,6 +5411,38 @@ class AgentTeam(SpawnAnnounceProtocol):
             logger.debug(f"Spawned sub-agent {agent_id} for task {task_id}")
             return spawned
     
+    def _record_completion(
+        self,
+        agent_id: str,
+        task_id: str,
+        result: Any,
+        success: bool,
+        error: Optional[str],
+        metadata: Optional[Dict[str, Any]]
+    ) -> Tuple[str, Dict[str, Any]]:
+        """Store the completion; return the event to publish. The caller holds ``_spawn_lock``."""
+        completion_event = SubAgentCompletionEvent(
+            agent_id=agent_id,
+            task_id=task_id,
+            result=result,
+            success=success,
+            error=error,
+            parent_id=self._team_id,
+            metadata=metadata or {}
+        )
+        self._completion_events.append(completion_event)
+        event_type = EventType.SUBAGENT_COMPLETED.value if success else EventType.SUBAGENT_ERROR.value
+        return event_type, {
+            "agent_id": agent_id,
+            "task_id": task_id,
+            "parent_id": self._team_id,
+            "result": result,
+            "success": success,
+            "error": error,
+            "completion_time": completion_event.completion_time,
+            "metadata": completion_event.metadata
+        }
+
     def announce_completion(
         self,
         agent_id: str,
@@ -5413,36 +5457,12 @@ class AgentTeam(SpawnAnnounceProtocol):
         Note: For async contexts, use aannounce_completion() to avoid blocking the event loop.
         """
         with self._spawn_lock:
-            # Create completion event
-            completion_event = SubAgentCompletionEvent(
-                agent_id=agent_id,
-                task_id=task_id,
-                result=result,
-                success=success,
-                error=error,
-                parent_id=self._team_id,
-                metadata=metadata or {}
-            )
-            
-            # Store the completion event
-            self._completion_events.append(completion_event)
+            event_type, payload = self._record_completion(
+                agent_id, task_id, result, success, error, metadata)
             
             # Publish completion event via event bus
             if self._event_bus:
-                event_type = EventType.SUBAGENT_COMPLETED.value if success else EventType.SUBAGENT_ERROR.value
-                self._event_bus.publish(
-                    event_type,
-                    {
-                        "agent_id": agent_id,
-                        "task_id": task_id,
-                        "parent_id": self._team_id,
-                        "result": result,
-                        "success": success,
-                        "error": error,
-                        "completion_time": completion_event.completion_time,
-                        "metadata": completion_event.metadata
-                    }
-                )
+                self._event_bus.publish(event_type, payload)
             
             logger.debug(f"Announced completion for sub-agent {agent_id}: {'success' if success else 'error'}")
     
@@ -5551,41 +5571,8 @@ class AgentTeam(SpawnAnnounceProtocol):
         # both paths must share one real thread lock. This critical section is
         # purely synchronous (no await), so holding the thread lock is safe.
         with self._spawn_lock:
-            # Create unique IDs. agent_id keys self._spawned_agents, so retry on
-            # the (rare) truncated-UUID collision rather than silently clobbering
-            # an existing spawn record - the same guard the endpoint-path
-            # generator uses.
-            agent_id = f"{self._team_id}_{str(uuid.uuid4())[:8]}"
-            while agent_id in self._spawned_agents:
-                agent_id = f"{self._team_id}_{str(uuid.uuid4())[:8]}"
-            task_id = f"task_{str(uuid.uuid4())[:8]}"
-            
-            # Ensure event bus is initialized
-            if self._event_bus is None:
-                self._event_bus = EventBus()
-                # Subscribe to completion events for this team
-                self._event_bus.subscribe(
-                    self._handle_sub_agent_completion, 
-                    [EventType.SUBAGENT_COMPLETED.value, EventType.SUBAGENT_ERROR.value]
-                )
-            
-            # Create spawned agent record
-            spawned = SpawnedSubAgent(
-                agent_id=agent_id,
-                task_id=task_id,
-                agent=agent,
-                task=task,
-                spawn_time=time.time(),
-                parent_id=self._team_id,
-                metadata=metadata or {}
-            )
-            
-            # Store spawn record and callback
-            self._spawned_agents[agent_id] = spawned
-            if completion_callback:
-                self._completion_callbacks[agent_id] = completion_callback
-            
-            self._publish_spawned(spawned)
+            spawned = self._register_spawn(agent, task, completion_callback, metadata)
+            agent_id, task_id = spawned.agent_id, spawned.task_id
 
         # Execute sub-agent asynchronously using asyncio.create_task
         async def _aexecute_sub_agent():
@@ -5628,34 +5615,12 @@ class AgentTeam(SpawnAnnounceProtocol):
         # spawn thread. The awaited publish happens outside the lock so we never
         # hold a thread lock across an await.
         with self._spawn_lock:
-            # Create completion event
-            completion_event = SubAgentCompletionEvent(
-                agent_id=agent_id,
-                task_id=task_id,
-                result=result,
-                success=success,
-                error=error,
-                parent_id=self._team_id,
-                metadata=metadata or {}
-            )
-            
-            # Store the completion event
-            self._completion_events.append(completion_event)
+            event_type, payload = self._record_completion(
+                agent_id, task_id, result, success, error, metadata)
             event_bus = self._event_bus
         
         # Publish completion event via event bus (use async if available)
         if event_bus:
-            event_type = EventType.SUBAGENT_COMPLETED.value if success else EventType.SUBAGENT_ERROR.value
-            payload = {
-                "agent_id": agent_id,
-                "task_id": task_id,
-                "parent_id": self._team_id,
-                "result": result,
-                "success": success,
-                "error": error,
-                "completion_time": completion_event.completion_time,
-                "metadata": completion_event.metadata
-            }
             if hasattr(event_bus, 'publish_async'):
                 await event_bus.publish_async(event_type, payload)
             else:

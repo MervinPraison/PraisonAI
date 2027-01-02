@@ -265,3 +265,87 @@ def test_both_spawn_methods_send_the_same_prompt_and_event(monkeypatch, task, pr
     assert [e["agent_id"] for e in events] == [first.agent_id, second.agent_id]
     assert events[0].keys() == events[1].keys()
     assert [(e["agent_name"], e["metadata"]) for e in events] == [("f", {"k": 1})] * 2
+
+
+class _RecordingAgent:
+    name = "rec"
+
+    def __init__(self, error=None):
+        self.error = error
+        self.prompts = []
+
+    def start(self, prompt):
+        self.prompts.append(prompt)
+        if self.error:
+            raise self.error
+        return "done"
+
+    async def astart(self, prompt):
+        return self.start(prompt)
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("boom")])
+@pytest.mark.parametrize("is_async", [False, True])
+def test_spawn_registers_and_announces_once(is_async, error):
+    import asyncio
+    import threading
+
+    agent, called, done = _RecordingAgent(error), [], threading.Event()
+    team = AgentTeam(agents=[], output="silent")
+
+    def callback(event):
+        called.append(event)
+        done.set()
+
+    async def spawn():
+        spawned = await team.aspawn_sub_agent(agent, "go", callback)
+        await asyncio.gather(*team._bg_spawn_tasks)
+        return spawned
+
+    spawned = asyncio.run(spawn()) if is_async else team.spawn_sub_agent(agent, "go", callback)
+    assert done.wait(5)
+    [stored] = team.wait_for_completions(timeout=5)
+
+    assert agent.prompts == ["go"]
+    first, second = team._event_bus.get_history()
+    assert first.type == "subagent.spawned"
+    assert first.data == {
+        "agent_id": spawned.agent_id,
+        "task_id": spawned.task_id,
+        "parent_id": team._team_id,
+        "agent_name": "rec",
+        "spawn_time": spawned.spawn_time,
+        "metadata": {},
+    }
+    assert second.type == ("subagent.error" if error else "subagent.completed")
+    assert second.data == {
+        "agent_id": spawned.agent_id,
+        "task_id": spawned.task_id,
+        "parent_id": team._team_id,
+        "result": None if error else "done",
+        "success": not error,
+        "error": "boom" if error else None,
+        "completion_time": stored.completion_time,
+        "metadata": {},
+    }
+    assert called == [stored]
+    assert team.get_spawned_agents() == []
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_announce_stores_and_publishes_the_given_metadata(is_async):
+    import asyncio
+
+    team = AgentTeam(agents=[], output="silent")
+    team.spawn_sub_agent(_RecordingAgent(), "go")  # creates the event bus
+    team.wait_for_completions(timeout=5)
+    args, kwargs = ("a", "t", "r"), {"metadata": {"k": 1}}
+    if is_async:
+        asyncio.run(team.aannounce_completion(*args, **kwargs))
+    else:
+        team.announce_completion(*args, **kwargs)
+
+    [stored] = team.wait_for_completions(timeout=5, agent_ids=["a"])
+    published = team._event_bus.get_history()[-1]
+    assert stored.metadata == published.data["metadata"] == {"k": 1}
+    assert (published.type, published.data["result"]) == ("subagent.completed", "r")
