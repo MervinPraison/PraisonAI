@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import ctypes
 import datetime
 import ipaddress
@@ -33,7 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from private_file import write_private_file
 
@@ -2353,6 +2354,40 @@ class _ComputerSessionManager:
                 self._attach_bridge_notifications_locked(drv)
             return drv
 
+    @contextlib.contextmanager
+    def borrow_bridge_driver(self, timeout_s: float) -> Iterator[Optional[Any]]:
+        """Yield the session's bridge driver, or a temporary one that is closed afterwards.
+
+        Yields None when the desktop app cannot be reached. The lock is only held
+        while the active driver is read, never during the caller's question.
+        """
+        with self._lock:
+            active = self.active_driver if self._is_bridge_driver else None
+        if active is not None:
+            yield active
+            return
+        temporary: Optional[Any] = None
+        socket_path, computer_token = _get_bridge_env_pair()
+        if socket_path:
+            try:
+                temporary = _create_bridge_driver(
+                    endpoint=socket_path,
+                    token=computer_token,
+                    timeout_s=timeout_s,
+                    session_id=self.session_id or "",
+                )
+            except Exception:
+                temporary = None
+        try:
+            yield temporary
+        finally:
+            close_fn = getattr(temporary, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
     def push_hud_voice_status(
         self,
         *,
@@ -2366,41 +2401,15 @@ class _ComputerSessionManager:
             "voice_state": str(voice_state or "off"),
             "caption": scrub_text(str(caption or ""))[:240],
         }
-        drv: Optional[Any] = None
-        transient = False
-        with self._lock:
-            if self.active_driver is not None and self._is_bridge_driver:
-                drv = self.active_driver
-        if drv is None:
-            socket_path, computer_token = _get_bridge_env_pair()
-            if not socket_path:
+        with self.borrow_bridge_driver(0.5) as drv:
+            if drv is None:
                 return
             try:
-                drv = _create_bridge_driver(
-                    endpoint=socket_path,
-                    token=computer_token,
-                    timeout_s=0.5,
-                    session_id=self.session_id or "",
-                )
-                transient = True
+                call_rpc = getattr(drv, "call_rpc", None)
+                if callable(call_rpc):
+                    call_rpc("voice_status", params)
             except Exception:
-                return
-        if drv is None:
-            return
-        try:
-            call_rpc = getattr(drv, "call_rpc", None)
-            if callable(call_rpc):
-                call_rpc("voice_status", params)
-        except Exception:
-            pass
-        finally:
-            if transient:
-                close_fn = getattr(drv, "close", None)
-                if callable(close_fn):
-                    try:
-                        close_fn()
-                    except Exception:
-                        pass
+                pass
 
     def _close_journal_locked(self, *, status: str, reason: str) -> None:
         journal = self.active_journal
@@ -4278,54 +4287,31 @@ class ComputerManager:
 
     def _query_bridge_permissions(self, timeout_s: float = 2.5) -> Optional[Dict[str, Any]]:
         """Query OS permissions from the desktop bridge with a bounded timeout."""
-        socket_path, computer_token = _get_bridge_env_pair()
+        socket_path, _token = _get_bridge_env_pair()
         if not socket_path:
             return None
-        drv: Optional[Any] = None
-        transient = False
-        with self._session_mgr._lock:
-            if self._session_mgr.active_driver is not None and self._session_mgr._is_bridge_driver:
-                drv = self._session_mgr.active_driver
-        if drv is None:
+        with self._session_mgr.borrow_bridge_driver(min(float(timeout_s), 3.0)) as drv:
+            if drv is None:
+                return None
             try:
-                drv = _create_bridge_driver(
-                    endpoint=socket_path,
-                    token=computer_token,
-                    timeout_s=min(float(timeout_s), 3.0),
-                    session_id=self._session_mgr.session_id or "",
-                )
-                transient = True
+                get_perms = getattr(drv, "get_permissions", None)
+                if callable(get_perms):
+                    res = get_perms()
+                else:
+                    call_rpc = getattr(drv, "call_rpc", None)
+                    if not callable(call_rpc):
+                        return None
+                    try:
+                        res = call_rpc("get_permissions", {}, timeout_s=min(float(timeout_s), 3.0))
+                    except TypeError:
+                        res = call_rpc("get_permissions", {})
+                if isinstance(res, Mapping) and any(
+                    k in res for k in ("screen_recording", "accessibility", "microphone")
+                ):
+                    return dict(res)
+                return None
             except Exception:
                 return None
-        if drv is None:
-            return None
-        try:
-            get_perms = getattr(drv, "get_permissions", None)
-            if callable(get_perms):
-                res = get_perms()
-            else:
-                call_rpc = getattr(drv, "call_rpc", None)
-                if not callable(call_rpc):
-                    return None
-                try:
-                    res = call_rpc("get_permissions", {}, timeout_s=min(float(timeout_s), 3.0))
-                except TypeError:
-                    res = call_rpc("get_permissions", {})
-            if isinstance(res, Mapping) and any(
-                k in res for k in ("screen_recording", "accessibility", "microphone")
-            ):
-                return dict(res)
-            return None
-        except Exception:
-            return None
-        finally:
-            if transient:
-                close_fn = getattr(drv, "close", None)
-                if callable(close_fn):
-                    try:
-                        close_fn()
-                    except Exception:
-                        pass
 
     def runs_root(self) -> pathlib.Path:
         return _runs_dir()
@@ -4485,60 +4471,36 @@ class ComputerManager:
         raise_on_rpc_error: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Invoke a permission action RPC on the live desktop bridge if connected."""
-        socket_path, computer_token = _get_bridge_env_pair()
-        drv: Optional[Any] = None
-        transient = False
-        with self._session_mgr._lock:
-            if self._session_mgr.active_driver is not None and self._session_mgr._is_bridge_driver:
-                drv = self._session_mgr.active_driver
-        if drv is None and socket_path:
-            try:
-                drv = _create_bridge_driver(
-                    endpoint=socket_path,
-                    token=computer_token,
-                    timeout_s=float(timeout_s),
-                    session_id=self._session_mgr.session_id or "",
-                )
-                transient = True
-            except Exception:
-                drv = None
-        if drv is None:
-            return None
-        try:
-            rpc_fn = getattr(drv, method, None)
-            call_rpc = getattr(drv, "call_rpc", None)
-            if callable(rpc_fn):
-                res = rpc_fn(kind)
-            elif callable(call_rpc):
-                try:
-                    res = call_rpc(method, {"kind": kind}, timeout_s=float(timeout_s))
-                except TypeError:
-                    res = call_rpc(method, {"kind": kind})
-            else:
+        with self._session_mgr.borrow_bridge_driver(float(timeout_s)) as drv:
+            if drv is None:
                 return None
-            if isinstance(res, Mapping):
-                return dict(res)
-            if raise_on_rpc_error:
-                raise self._BridgePermissionRpcError(
-                    f"Desktop bridge returned an invalid response for {method}."
-                )
-            return None
-        except self._BridgePermissionRpcError:
-            raise
-        except Exception as exc:
-            if raise_on_rpc_error:
-                raise self._BridgePermissionRpcError(
-                    scrub_text(f"Desktop bridge {method} RPC failed after connecting: {exc}")
-                ) from exc
-            return None
-        finally:
-            if transient:
-                close_fn = getattr(drv, "close", None)
-                if callable(close_fn):
+            try:
+                rpc_fn = getattr(drv, method, None)
+                call_rpc = getattr(drv, "call_rpc", None)
+                if callable(rpc_fn):
+                    res = rpc_fn(kind)
+                elif callable(call_rpc):
                     try:
-                        close_fn()
-                    except Exception:
-                        pass
+                        res = call_rpc(method, {"kind": kind}, timeout_s=float(timeout_s))
+                    except TypeError:
+                        res = call_rpc(method, {"kind": kind})
+                else:
+                    return None
+                if isinstance(res, Mapping):
+                    return dict(res)
+                if raise_on_rpc_error:
+                    raise self._BridgePermissionRpcError(
+                        f"Desktop bridge returned an invalid response for {method}."
+                    )
+                return None
+            except self._BridgePermissionRpcError:
+                raise
+            except Exception as exc:
+                if raise_on_rpc_error:
+                    raise self._BridgePermissionRpcError(
+                        scrub_text(f"Desktop bridge {method} RPC failed after connecting: {exc}")
+                    ) from exc
+                return None
 
     # --- Route implementations -----------------------------------------
 
@@ -4983,80 +4945,55 @@ class ComputerManager:
 
     def request_microphone_permission(self) -> Tuple[int, Dict[str, Any]]:
         """Trigger OS microphone permission request via the live desktop bridge."""
-        socket_path, computer_token = _get_bridge_env_pair()
-        drv: Optional[Any] = None
-        transient = False
-        with self._session_mgr._lock:
-            if self._session_mgr.active_driver is not None and self._session_mgr._is_bridge_driver:
-                drv = self._session_mgr.active_driver
-        if drv is None and socket_path:
+        with self._session_mgr.borrow_bridge_driver(15.0) as drv:
+            if drv is None:
+                return 200, {
+                    "ok": True,
+                    "microphone": "unknown",
+                    "granted": False,
+                    "message": (
+                        f"Desktop bridge is not connected. Open {_mic_settings_path()} "
+                        "to grant access."
+                    ),
+                }
+
             try:
-                drv = _create_bridge_driver(
-                    endpoint=socket_path,
-                    token=computer_token,
-                    timeout_s=15.0,
-                    session_id=self._session_mgr.session_id or "",
-                )
-                transient = True
-            except Exception:
-                drv = None
-
-        if drv is None:
-            return 200, {
-                "ok": True,
-                "microphone": "unknown",
-                "granted": False,
-                "message": (
-                    f"Desktop bridge is not connected. Open {_mic_settings_path()} "
-                    "to grant access."
-                ),
-            }
-
-        try:
-            req_fn = getattr(drv, "request_microphone_permission", None)
-            if callable(req_fn):
-                res = req_fn()
-            else:
-                call_rpc = getattr(drv, "call_rpc", None)
-                res = call_rpc("request_microphone_permission", {}) if callable(call_rpc) else {}
-            if isinstance(res, Mapping):
-                raw_state = res.get("microphone")
-                if raw_state is None and "granted" in res:
-                    raw_state = "granted" if res.get("granted") else "denied"
-                mic_state = _normalize_permission_state(raw_state)
-            else:
-                mic_state = _normalize_permission_state(res)
-            granted = mic_state == "granted"
-            if granted:
-                msg = "Microphone access granted."
-            elif mic_state == "unavailable":
-                msg = "No microphone device is available. Connect a microphone and try again."
-            elif mic_state in ("denied", "restricted"):
-                plat = res.get("platform") if isinstance(res, Mapping) else None
-                msg = f"Microphone access denied. Open {_mic_settings_path(plat)}."
-            else:
-                msg = "Microphone permission prompt shown."
-            return 200, {
-                "ok": True,
-                "microphone": mic_state,
-                "granted": granted,
-                "message": msg,
-            }
-        except Exception as exc:
-            return 200, {
-                "ok": False,
-                "microphone": "unknown",
-                "granted": False,
-                "error": scrub_text(f"Failed to request microphone permission: {exc}"),
-            }
-        finally:
-            if transient:
-                close_fn = getattr(drv, "close", None)
-                if callable(close_fn):
-                    try:
-                        close_fn()
-                    except Exception:
-                        pass
+                req_fn = getattr(drv, "request_microphone_permission", None)
+                if callable(req_fn):
+                    res = req_fn()
+                else:
+                    call_rpc = getattr(drv, "call_rpc", None)
+                    res = call_rpc("request_microphone_permission", {}) if callable(call_rpc) else {}
+                if isinstance(res, Mapping):
+                    raw_state = res.get("microphone")
+                    if raw_state is None and "granted" in res:
+                        raw_state = "granted" if res.get("granted") else "denied"
+                    mic_state = _normalize_permission_state(raw_state)
+                else:
+                    mic_state = _normalize_permission_state(res)
+                granted = mic_state == "granted"
+                if granted:
+                    msg = "Microphone access granted."
+                elif mic_state == "unavailable":
+                    msg = "No microphone device is available. Connect a microphone and try again."
+                elif mic_state in ("denied", "restricted"):
+                    plat = res.get("platform") if isinstance(res, Mapping) else None
+                    msg = f"Microphone access denied. Open {_mic_settings_path(plat)}."
+                else:
+                    msg = "Microphone permission prompt shown."
+                return 200, {
+                    "ok": True,
+                    "microphone": mic_state,
+                    "granted": granted,
+                    "message": msg,
+                }
+            except Exception as exc:
+                return 200, {
+                    "ok": False,
+                    "microphone": "unknown",
+                    "granted": False,
+                    "error": scrub_text(f"Failed to request microphone permission: {exc}"),
+                }
 
     def list_runs(self, *, query: str = "", limit: int = 50) -> Dict[str, Any]:
         root = self.runs_root()
