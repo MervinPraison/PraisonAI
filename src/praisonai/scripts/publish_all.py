@@ -65,19 +65,13 @@ def _apply_changed_only(
     skip_wrapper_flag: bool,
 ) -> None:
     """Auto-skip unchanged tier packages; always refresh wrapper when deps ship."""
-    if overrides.get("agents"):
-        changed.add("agents")
-    for key in ("code", "bot", "train", "browser", "mcp", "sandbox", "deploy"):
-        if overrides.get(key):
-            changed.add(key)
-    if overrides.get("wrapper"):
-        changed.add("wrapper")
-
-    for key in ("agents", "code", "bot", "train", "browser", "mcp", "sandbox", "deploy"):
+    changed.update(key for key in lib.PACKAGE_KEYS if overrides.get(key))
+    dependencies = ("agents", *lib.VERSION_FILES)
+    for key in dependencies:
         if key not in changed:
             skip[key] = True
 
-    dep_publish = any(not skip[k] for k in ("agents", "code", "bot", "train", "browser", "mcp", "sandbox", "deploy"))
+    dep_publish = any(not skip[k] for k in dependencies)
     if dep_publish and not skip_wrapper_flag:
         skip["wrapper"] = False
     elif "wrapper" not in changed:
@@ -100,18 +94,7 @@ def _print_plan(
             names = ", ".join(lib.PYPI_NAMES[k] for k in lib.PACKAGE_KEYS if k in changed)
             print(f"  Changed: {names or '(none)'}")
         print()
-    order = [
-        ("agents", lib.PYPI_NAMES["agents"]),
-        ("code", lib.PYPI_NAMES["code"]),
-        ("bot", lib.PYPI_NAMES["bot"]),
-        ("train", lib.PYPI_NAMES["train"]),
-        ("browser", lib.PYPI_NAMES["browser"]),
-        ("mcp", lib.PYPI_NAMES["mcp"]),
-        ("sandbox", lib.PYPI_NAMES["sandbox"]),
-        ("deploy", lib.PYPI_NAMES["deploy"]),
-        ("wrapper", lib.PYPI_NAMES["wrapper"]),
-    ]
-    for key, pypi_name in order:
+    for key, pypi_name in lib.PYPI_NAMES.items():
         if skip.get(key):
             reason = "unchanged" if changed_only and changed and key not in changed else "skip"
             print(f"  SKIP  {pypi_name} ({reason})")
@@ -129,36 +112,15 @@ def _wrapper_bump_kwargs(
     skip: dict[str, bool],
 ) -> dict:
     """Pin-only for unchanged tier packages; full pin for published ones."""
-    return {
-        "agents_version": planned["agents"],
-        "code_version": planned["code"] if not skip["code"] else current["code"],
-        "code_pin_only": skip["code"],
-        "bot_version": planned["bot"] if not skip["bot"] else current["bot"],
-        "bot_pin_only": skip["bot"],
-        "train_version": planned["train"] if not skip["train"] else current["train"],
-        "train_pin_only": skip["train"],
-        "browser_version": planned["browser"] if not skip["browser"] else current["browser"],
-        "browser_pin_only": skip["browser"],
-        "mcp_version": planned["mcp"] if not skip["mcp"] else current["mcp"],
-        "mcp_pin_only": skip["mcp"],
-        "sandbox_version": planned["sandbox"] if not skip["sandbox"] else current["sandbox"],
-        "sandbox_pin_only": skip["sandbox"],
-        "deploy_version": planned["deploy"] if not skip["deploy"] else current["deploy"],
-        "deploy_pin_only": skip["deploy"],
-    }
+    kwargs: dict = {"agents_version": planned["agents"]}
+    for key in lib.VERSION_FILES:
+        kwargs[f"{key}_version"] = current[key] if skip[key] else planned[key]
+        kwargs[f"{key}_pin_only"] = skip[key]
+    return kwargs
 
 
 def _validate_kwargs(planned: dict[str, str], skip: dict[str, bool]) -> dict:
-    return {
-        "agents_version": None if skip["agents"] else planned["agents"],
-        "code_version": None if skip["code"] else planned["code"],
-        "bot_version": None if skip["bot"] else planned["bot"],
-        "train_version": None if skip["train"] else planned["train"],
-        "browser_version": None if skip["browser"] else planned["browser"],
-        "mcp_version": None if skip["mcp"] else planned["mcp"],
-        "sandbox_version": None if skip["sandbox"] else planned["sandbox"],
-        "deploy_version": None if skip["deploy"] else planned["deploy"],
-    }
+    return {f"{key}_version": None if skip[key] else planned[key] for key in ("agents", *lib.VERSION_FILES)}
 
 
 def _publish(
@@ -185,7 +147,7 @@ def _publish(
             else:
                 lib.raise_core_minimum(planned["agents"], (key,))
                 lib.bump_small_package_files(key, ver)
-            lib.publish_package(root / "src" / f"praisonai-{key}")
+            lib.publish_package(lib.package_dir(key))
         if not args.no_git:  # also after an earlier run that published but did not commit
             files = (lib.small_package_release_files(key) if key != "agents"
                      else [lib.CORE_PYPROJECT, "src/praisonai-agents/uv.lock"])
@@ -209,7 +171,7 @@ def _publish(
         raise RuntimeError("The wrapper's dependencies could not be resolved")
     if not args.no_git:
         bump.release(ver, use_frozen_lock=True, no_add_all=True)
-    lib.publish_package(lib.wrapper_dir())
+    lib.publish_package(lib.package_dir("wrapper"))
 
 
 def main() -> None:
@@ -237,24 +199,10 @@ def main() -> None:
     parser.add_argument("--force", "-f", action="store_true", help="Allow dirty git tree")
     parser.add_argument("--no-git", action="store_true", help="Publish only; skip git commit/push/tag")
     parser.add_argument("--max-wait", type=int, default=600, help="PyPI propagation wait (seconds)")
-    parser.add_argument("--skip-agents", action="store_true")
-    parser.add_argument("--skip-code", action="store_true")
-    parser.add_argument("--skip-bot", action="store_true")
-    parser.add_argument("--skip-train", action="store_true")
-    parser.add_argument("--skip-browser", action="store_true")
-    parser.add_argument("--skip-mcp", action="store_true")
-    parser.add_argument("--skip-sandbox", action="store_true")
-    parser.add_argument("--skip-deploy", action="store_true")
-    parser.add_argument("--skip-wrapper", action="store_true")
-    parser.add_argument("--agents-version", default=None)
-    parser.add_argument("--code-version", default=None)
-    parser.add_argument("--bot-version", default=None)
-    parser.add_argument("--train-version", default=None)
-    parser.add_argument("--browser-version", default=None)
-    parser.add_argument("--mcp-version", default=None)
-    parser.add_argument("--sandbox-version", default=None)
-    parser.add_argument("--deploy-version", default=None)
-    parser.add_argument("--wrapper-version", default=None)
+    for key in lib.PACKAGE_KEYS:
+        parser.add_argument(f"--skip-{key}", action="store_true")
+    for key in lib.PACKAGE_KEYS:
+        parser.add_argument(f"--{key}-version", default=None)
     args = parser.parse_args()
 
     root = lib.project_root()
@@ -263,28 +211,9 @@ def main() -> None:
     since_ref = args.since or (lib.resolve_since_ref(root) if changed_only else None)
     changed: set[str] | None = None
 
-    skip = {
-        "agents": args.skip_agents,
-        "code": args.skip_code,
-        "bot": args.skip_bot,
-        "train": args.skip_train,
-        "browser": args.skip_browser,
-        "mcp": args.skip_mcp,
-        "sandbox": args.skip_sandbox,
-        "deploy": args.skip_deploy,
-        "wrapper": args.skip_wrapper,
-    }
-    overrides = {
-        "agents": args.agents_version,
-        "code": args.code_version,
-        "bot": args.bot_version,
-        "train": args.train_version,
-        "browser": args.browser_version,
-        "mcp": args.mcp_version,
-        "sandbox": args.sandbox_version,
-        "deploy": args.deploy_version,
-        "wrapper": args.wrapper_version,
-    }
+    options = vars(args)
+    skip = {key: options[f"skip_{key}"] for key in lib.PACKAGE_KEYS}
+    overrides = {key: options[f"{key}_version"] for key in lib.PACKAGE_KEYS}
 
     if changed_only:
         changed = lib.detect_changed_packages(since_ref, root)

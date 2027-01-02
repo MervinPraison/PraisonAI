@@ -108,6 +108,28 @@ def test_every_small_package_asks_for_the_new_core_and_all_files_are_pushed(rele
         assert _git(release.origin, "show", f"{folder}/uv.lock") == "new\n"
 
 
+def test_a_package_added_to_the_library_needs_no_edit_in_the_script(release, scripts, monkeypatch):
+    lib, _ = scripts
+    names = dict(lib.PYPI_NAMES)
+    wrapper = names.pop("wrapper")
+    monkeypatch.setattr(lib, "PYPI_NAMES", {**names, "extra": "praisonai-extra", "wrapper": wrapper})
+    monkeypatch.setattr(lib, "PACKAGE_KEYS", tuple(lib.PYPI_NAMES))
+    monkeypatch.setitem(lib.VERSION_FILES, "extra", "praisonai_extra/_version.py")
+    package = release.root / "src/praisonai-extra"
+    (package / "praisonai_extra").mkdir(parents=True)
+    (package / "pyproject.toml").write_text('version = "0.0.1"\ndependencies = ["praisonaiagents>=1.9.0"]\n')
+    (package / "praisonai_extra/_version.py").write_text('__version__ = "0.0.1"\n')
+    (package / "README.md").write_text("Extra\n")
+    _git(release.root, "add", ".")
+    _git(release.root, "commit", "-q", "-m", "add extra")
+    _git(release.root, "push", "-q", "origin", "main")
+
+    code, out = release("--all", "--skip-wrapper", "--extra-version", "0.5.0")
+    assert code == 0, out
+    assert ("praisonai-extra", "0.5.0") in release.published
+    assert "0.5.0" in _git(release.origin, "show", "main:src/praisonai-extra/praisonai_extra/_version.py")
+
+
 def test_a_package_that_is_not_released_keeps_its_minimum(release):
     code, out = release("--all", "--skip-wrapper", "--skip-train")
     assert code == 0, out
