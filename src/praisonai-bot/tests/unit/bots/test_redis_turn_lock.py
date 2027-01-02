@@ -831,3 +831,113 @@ async def test_fail_closed_schedule_append_retries_after_refusal():
     assert [row["role"] for row in history] == ["user", "assistant"]
     assert history[0]["content"] == "question"
     assert history[1]["content"] == "reply"
+
+
+@pytest.mark.asyncio
+async def test_fail_closed_outage_budget_resets_after_redis_answers():
+    class Clock:
+        now = 0.0
+
+        def __call__(self):
+            return self.now
+
+    class ScriptedRedis(FakeRedis):
+        def __init__(self, clock):
+            super().__init__()
+            self.clock = clock
+            self.actions = ["error", "busy", "error", "ok"]
+
+        async def set(self, key, value, nx=False, px=None):
+            action = self.actions.pop(0)
+            if action == "error":
+                raise RuntimeError("redis down")
+            if action == "busy":
+                # Redis answers, then healthy contention outlasts the wait.
+                self.clock.now += 10.0
+                return None
+            return await super().set(key, value, nx=nx, px=px)
+
+    clock = Clock()
+    redis = ScriptedRedis(clock)
+    lock = RedisTurnLock(
+        redis,
+        ttl=5.0,
+        poll_interval=0.001,
+        degrade_mode="fail_closed",
+        fail_closed_wait=5.0,
+        clock=clock,
+    )
+
+    async with lock.get("k") as lease:
+        assert lease.degraded is False
+    assert redis.actions == []
+
+
+@pytest.mark.asyncio
+async def test_renew_remote_reports_whether_lease_is_still_owned():
+    redis = FakeRedis()
+    lock = RedisTurnLock(redis, ttl=5.0)
+    key = lock._redis_key("k")
+
+    assert await lock._renew_remote(key, "me", 1000) is False
+    redis.store[key] = "me"
+    redis._expiry[key] = redis._clock() + 5
+    assert await lock._renew_remote(key, "me", 1000) is True
+    redis.store[key] = "other"
+    assert await lock._renew_remote(key, "me", 1000) is False
+
+    class NoEvalRedis:
+        def __init__(self):
+            self.store = {}
+
+        async def eval(self, *args):
+            raise RuntimeError("eval unsupported")
+
+        async def get(self, key):
+            return self.store.get(key)
+
+        async def set(self, key, value, nx=False, px=None):
+            if nx and key in self.store:
+                return None
+            self.store[key] = value
+            return True
+
+    fallback = NoEvalRedis()
+    fallback_lock = RedisTurnLock(fallback, ttl=5.0)
+    assert await fallback_lock._renew_remote("k", "me", 1000) is False
+    fallback.store["k"] = "me"
+    assert await fallback_lock._renew_remote("k", "me", 1000) is True
+
+
+@pytest.mark.asyncio
+async def test_fail_closed_schedule_append_discarded_after_reset():
+    class FailOnceRedis(FakeRedis):
+        def __init__(self):
+            super().__init__()
+            self.fail = True
+
+        async def set(self, key, value, nx=False, px=None):
+            if self.fail:
+                self.fail = False
+                raise RuntimeError("redis down")
+            return await super().set(key, value, nx=nx, px=px)
+
+    lock = RedisTurnLock(
+        FailOnceRedis(),
+        ttl=5.0,
+        poll_interval=0.001,
+        degrade_mode="fail_closed",
+        fail_closed_wait=0.0,
+    )
+    manager = BotSessionManager(platform="telegram", turn_lock_map=lock)
+    manager._APPEND_RETRY_INITIAL_SECONDS = 0.01
+    manager._APPEND_RETRY_MAX_SECONDS = 0.01
+    key = manager._storage_key("user-1")
+
+    await manager._append_delivered_exchange(key, "question", "reply")
+    assert manager._pending_append_tasks
+    tasks = list(manager._pending_append_tasks)
+    manager.reset("user-1")
+    await asyncio.wait_for(asyncio.gather(*tasks), timeout=1.0)
+
+    assert manager._read_exported_history(key) == []

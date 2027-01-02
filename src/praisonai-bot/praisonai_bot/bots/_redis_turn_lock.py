@@ -102,6 +102,7 @@ class _RedisLease:
                     release_turn_handoff()
                     await asyncio.sleep(min(poll, remaining))
                     continue
+                deadline = None  # Redis is answering again: a later outage gets a fresh wait.
                 if not ok and saw_error and await self._recover_own_lease(ttl_ms):
                     # SET may have committed before its reply was lost: renew
                     # the key we already own instead of waiting out its TTL.
@@ -128,8 +129,7 @@ class _RedisLease:
         try:
             if await self._lock._client.get(self._redis_key) != self._token:
                 return False
-            await self._lock._renew_remote(self._redis_key, self._token, ttl_ms)
-            return True
+            return await self._lock._renew_remote(self._redis_key, self._token, ttl_ms)
         except Exception:  # treat as an ordinary contention round; retry SET
             return False
 
@@ -275,16 +275,18 @@ class RedisTurnLock:
             if current == token:
                 await self._client.delete(redis_key)
 
-    async def _renew_remote(self, redis_key: str, token: str, ttl_ms: int) -> None:
-        """Owner-checked lease extension (compare-and-PEXPIRE)."""
+    async def _renew_remote(self, redis_key: str, token: str, ttl_ms: int) -> bool:
+        """Owner-checked lease extension (compare-and-PEXPIRE); whether ours was extended."""
         try:
-            await self._client.eval(self._RENEW_LUA, 1, redis_key, token, ttl_ms)
+            return bool(int(await self._client.eval(self._RENEW_LUA, 1, redis_key, token, ttl_ms) or 0))
         except Exception:
             # Fallback for clients without eval: renew only if still ours.
             current = await self._client.get(redis_key)
             if current == token:
                 # Re-claim (SET without NX) preserving the owner token + TTL.
                 await self._client.set(redis_key, token, px=ttl_ms)
+                return True
+            return False
 
     def _mark_degraded(self, reason: str) -> None:
         """Record a degraded turn-lock capability (Issue #4655 fail-open)."""

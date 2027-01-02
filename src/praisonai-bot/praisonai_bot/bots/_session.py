@@ -450,6 +450,8 @@ class BotSessionManager:
         self._last_active: Dict[str, float] = {}
         self._mirror_tasks: set = set()  # saves started by _add_mirror_entry_sync
         self._pending_append_tasks: set = set()  # refused appends waiting for the turn lock
+        self._append_generation: Dict[str, int] = {}  # bumped by reset() per key
+        self._append_epoch = 0  # bumped by reset_all()
         self._job_turn_tasks: set = set()  # turns started by finished background jobs
         self._last_reset: Dict[str, float] = {}  # Track last reset time per user
         # Issue #3804: per-session in-flight turn counter (storage_key -> depth).
@@ -4061,6 +4063,7 @@ class BotSessionManager:
         self._last_active.pop(storage_key, None)
         self._waiting_passive.pop(storage_key, None)
         self._last_reset[storage_key] = time.monotonic()
+        self._append_generation[storage_key] = self._append_generation.get(storage_key, 0) + 1
         # Clear any per-user model override (set via /model) so a "start fresh"
         # actually remedies a bad/unavailable model instead of every later turn
         # silently failing at the provider (Issue #4318). Overrides are keyed by
@@ -4349,6 +4352,7 @@ class BotSessionManager:
 
         self._histories.clear()
         self._rewrite_bases.clear()
+        self._append_epoch += 1  # invalidate pending continuation appends from before the reset
         # Clear prompt-prefix baselines alongside history so reopened sessions
         # each establish a fresh baseline (Issue #3352).
         self._prefix_sig.clear()
@@ -4419,6 +4423,9 @@ class BotSessionManager:
                 return list(history)
         return list(self._histories.get(storage_key, []))
 
+    def _append_token(self, key: str) -> Tuple[int, int]:
+        return (self._append_epoch, self._append_generation.get(key, 0))
+
     async def _append_delivered_exchange(
         self, key: str, prompt: str, result: str,
     ) -> None:
@@ -4428,15 +4435,17 @@ class BotSessionManager:
             # A fail-closed lock refused the lease; schedule a retry so the
             # delivered exchange is not lost from the continuation history.
             task = asyncio.get_running_loop().create_task(
-                self._retry_append_delivered_exchange(key, prompt, result)
+                self._retry_append_delivered_exchange(key, prompt, result, self._append_token(key))
             )
             self._pending_append_tasks.add(task)
             task.add_done_callback(self._pending_append_tasks.discard)
 
     async def _append_delivered_exchange_locked(
-        self, key: str, prompt: str, result: str,
-    ) -> None:
+        self, key: str, prompt: str, result: str, token: Optional[Tuple[int, int]] = None,
+    ) -> bool:
         async with self._locks.get(key):
+            if token is not None and token != self._append_token(key):
+                return False  # session was reset while this append waited
             # Let a failed read abort the append rather than replace history.
             history = (
                 self._read_rewrite_history(key) if self._store is not None
@@ -4448,15 +4457,18 @@ class BotSessionManager:
             ))
             self._save_history_for_key(key, history)
             self._last_active[key] = time.monotonic()
+            return True
 
     async def _retry_append_delivered_exchange(
-        self, key: str, prompt: str, result: str,
+        self, key: str, prompt: str, result: str, token: Tuple[int, int],
     ) -> None:
         delay = self._APPEND_RETRY_INITIAL_SECONDS
         while True:
             await asyncio.sleep(delay)
+            if token != self._append_token(key):
+                return  # session reset/cleared while waiting: drop the stale exchange
             try:
-                await self._append_delivered_exchange_locked(key, prompt, result)
+                await self._append_delivered_exchange_locked(key, prompt, result, token)
                 return
             except TurnLockUnavailableError:
                 delay = min(delay * 2, self._APPEND_RETRY_MAX_SECONDS)
