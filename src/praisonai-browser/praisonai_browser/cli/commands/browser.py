@@ -2702,6 +2702,32 @@ def launch_browser(
     else:
         console.print("[yellow]⚠️ Chrome may not have started properly[/yellow]")
     
+    def _cleanup():
+        """Stop Chrome and the server this command started; delete a temporary profile."""
+        console.print("\n[dim]Cleaning up...[/dim]")
+        try:
+            chrome_process.terminate()
+            chrome_process.wait(timeout=5)
+        except Exception:
+            try:
+                chrome_process.kill()
+            except Exception:
+                pass
+        
+        if server_process:
+            try:
+                server_process.terminate()
+                server_process.wait(timeout=5)
+            except Exception:
+                pass
+        
+        # Clean temp profile (preserve persistent profiles)
+        if not using_persistent_profile:
+            try:
+                shutil.rmtree(profile_dir)
+            except Exception:
+                pass
+    
     # If goal provided, run it
     if goal:
         console.print()
@@ -3087,30 +3113,7 @@ def launch_browser(
             exit_code = 3 if isinstance(e, (asyncio.TimeoutError, TimeoutError)) else 2
             console.print(f"[red]Error:[/red] {e}")
         
-        # Cleanup
-        console.print("\n[dim]Cleaning up...[/dim]")
-        try:
-            chrome_process.terminate()
-            chrome_process.wait(timeout=5)
-        except Exception:
-            try:
-                chrome_process.kill()
-            except Exception:
-                pass
-        
-        if server_process:
-            try:
-                server_process.terminate()
-                server_process.wait(timeout=5)
-            except Exception:
-                pass
-        
-        # Clean temp profile (preserve persistent profiles)
-        if not using_persistent_profile:
-            try:
-                shutil.rmtree(profile_dir)
-            except Exception:
-                pass
+        _cleanup()
         
         if exit_code:
             raise typer.Exit(exit_code)
@@ -3261,30 +3264,7 @@ def launch_browser(
             except EOFError:
                 break
         
-        # Cleanup
-        console.print("\n[dim]Cleaning up...[/dim]")
-        try:
-            chrome_process.terminate()
-            chrome_process.wait(timeout=5)
-        except Exception:
-            try:
-                chrome_process.kill()
-            except Exception:
-                pass
-        
-        if server_process:
-            try:
-                server_process.terminate()
-                server_process.wait(timeout=5)
-            except Exception:
-                pass
-        
-        # Clean temp profile (preserve persistent profiles)
-        if not using_persistent_profile:
-            try:
-                shutil.rmtree(profile_dir)
-            except Exception:
-                pass
+        _cleanup()
         
         console.print(f"[green]Completed {goal_count} goal(s)[/green]")
 

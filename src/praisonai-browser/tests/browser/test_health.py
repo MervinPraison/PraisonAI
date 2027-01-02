@@ -1,14 +1,16 @@
-"""The "does this address answer?" probe shared by the browser commands."""
+"""The "does this address answer?" probe shared by the browser commands, and the clean-up of `launch`."""
 
 import asyncio
 import sys
 import threading
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import web
 from typer.testing import CliRunner
 
+from praisonai_browser import cdp_agent
 from praisonai_browser.benchmark import BrowserBenchmark
 from praisonai_browser.cli.commands import browser
 
@@ -182,3 +184,39 @@ def test_every_probe_is_the_shared_one(chrome, tmp_path, monkeypatch):
     assert [call.args for call in probe.await_args_list] == [
         (VERSION, 2), (VERSION, 3), (HEALTH, 2), (VERSION, 3), (HEALTH, 2),
     ]
+
+
+@pytest.mark.parametrize("goal", [["inspect"], []], ids=["goal", "interactive"])
+@pytest.mark.parametrize("temporary", [True, False], ids=["temp-profile", "kept-profile"])
+@pytest.mark.parametrize("stuck", [False, True], ids=["stops", "stuck"])
+def test_launch_cleans_up(web_calls, chrome, tmp_path, monkeypatch, goal, temporary, stuck):
+    monkeypatch.setattr(cdp_agent, "run_cdp_only", AsyncMock(return_value={"success": True}))
+    mine = tmp_path / "mine"
+    temp = tmp_path / "temp"
+
+    def mkdtemp(**kwargs):
+        temp.mkdir()
+        return str(temp)
+
+    monkeypatch.setattr("tempfile.mkdtemp", mkdtemp)
+    if stuck:
+        monkeypatch.setattr(
+            browser.console, "input", MagicMock(side_effect=lambda *_: _break(chrome.processes) or "exit"))
+        monkeypatch.setattr(cdp_agent, "run_cdp_only", AsyncMock(
+            side_effect=lambda **_: _break(chrome.processes) or {"success": True}))
+    profile = ["--temp-profile"] if temporary else ["--chrome-profile", str(mine)]
+    result = launch(tmp_path, *profile, *goal)
+    assert result.exit_code == 0, result.output
+    assert result.output.count("Cleaning up...") == 1
+    bridge, started = chrome.processes
+    for process in (bridge, started):
+        process.terminate.assert_called_once_with()
+        process.wait.assert_called_once_with(timeout=5)
+    assert started.kill.call_count == (1 if stuck else 0)
+    bridge.kill.assert_not_called()
+    assert Path(mine if not temporary else temp).exists() is not temporary
+
+
+def _break(processes):
+    """From now on Chrome does not end within the time limit."""
+    processes[-1].wait.side_effect = TimeoutError
