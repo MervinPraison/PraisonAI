@@ -5,8 +5,9 @@ This module provides the result types for guardrail validation,
 following the same pattern as CrewAI for consistency.
 """
 
+import inspect
 from types import UnionType
-from typing import Any, Tuple, Union, get_args, get_origin
+from typing import Any, Callable, Tuple, Union, get_args, get_origin
 from pydantic import BaseModel, Field
 from .retry import GuardrailRetry
 
@@ -60,3 +61,15 @@ def is_verdict_annotation(annotation: Any) -> bool:
     if origin in (Union, UnionType):
         return all(is_verdict_annotation(arg) for arg in args)
     return origin is tuple and len(args) == 2 and args[0] is bool
+
+
+def check_guardrail_callable(guardrail: Callable, label: str) -> None:
+    """Raise ValueError unless ``guardrail`` takes one required argument and declares a known verdict."""
+    signature = inspect.signature(guardrail)
+    required = [p for p in signature.parameters.values() if p.default is inspect.Parameter.empty]
+    if len(required) != 1:
+        raise ValueError(f"{label} must accept exactly one parameter (TaskOutput)")
+    annotation = signature.return_annotation
+    if annotation != inspect.Signature.empty and not is_verdict_annotation(annotation):
+        raise ValueError(
+            "If return type is annotated, it must be bool, GuardrailResult, GuardrailRetry or Tuple[bool, Any]")

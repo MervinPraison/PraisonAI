@@ -506,24 +506,8 @@ class Task:
             return
             
         if callable(self.guardrail):
-            # Validate function signature
-            sig = inspect.signature(self.guardrail)
-            positional_args = [
-                param for param in sig.parameters.values()
-                if param.default is inspect.Parameter.empty
-            ]
-            if len(positional_args) != 1:
-                raise ValueError("Guardrail function must accept exactly one parameter (TaskOutput)")
-            
-            # Check return annotation if present
-            return_annotation = sig.return_annotation
-            if return_annotation != inspect.Signature.empty:
-                from ..guardrails.guardrail_result import is_verdict_annotation
-                if not is_verdict_annotation(return_annotation):
-                    raise ValueError(
-                        "If return type is annotated, it must be bool, GuardrailResult, GuardrailRetry or Tuple[bool, Any]"
-                    )
-            
+            from ..guardrails.guardrail_result import check_guardrail_callable
+            check_guardrail_callable(self.guardrail, "Guardrail function")
             self._guardrail_fn = self.guardrail
         elif isinstance(self.guardrail, str):
             # Create LLM-based guardrail
