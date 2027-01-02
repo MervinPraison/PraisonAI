@@ -480,6 +480,8 @@ def _run_profiled_chat(
         "role": "Assistant",
         "goal": "Help the user",
     }
+    if verbose:
+        agent_config["output"] = "verbose"
     if model:
         agent_config["llm"] = model
     if _rules_disabled(no_rules) or _auto_rules_off_in_config():

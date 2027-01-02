@@ -680,7 +680,7 @@ class LazyCommandGroup(TyperGroup):
             port: int = typer.Option(8000, "--port", "-p", help="Port to listen on"),
             host: str = typer.Option("127.0.0.1", "--host", "-h", help="Host to bind to (non-loopback needs an API key)"),
             config: str = typer.Option(None, "--config", "-c", help="Path to config file (YAML)"),
-            reload: bool = typer.Option(False, "--reload", "-r", help="Enable auto-reload for development"),
+            reload: bool = typer.Option(False, "--reload", "-r", help="Has no effect yet; restart the server after a change"),
             debug: bool = typer.Option(False, "--debug", "-d", help="Enable debug mode"),
             name: str = typer.Option("PraisonAI App", "--name", "-n", help="Application name"),
         ):
@@ -722,7 +722,7 @@ class LazyCommandGroup(TyperGroup):
             if agents:
                 console.print(f"[dim]Agents: {len(agents)}[/dim]")
             if reload:
-                console.print("[yellow]Auto-reload enabled (development mode)[/yellow]")
+                console.print("[yellow]--reload has no effect here: restart the server after a change[/yellow]")
             console.print()
             
             try:

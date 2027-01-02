@@ -619,3 +619,37 @@ def test_explicit_session_creation_persists_and_resumes(
             first_target, second_target, "child prompt"
         ]
         assert project_store.get_chat_history("stable.job") == history
+
+
+def test_continue_and_fork_branch_the_last_session(env, monkeypatch):
+    """``run --continue --fork`` works like ``run --session <last> --fork``."""
+    monkeypatch.setattr(
+        "praisonai_code.cli.state.project_sessions.find_last_session", lambda *a, **k: "last-one"
+    )
+
+    result = CliRunner().invoke(run_cmd.app, ["--continue", "--fork", "hi"])
+
+    assert result.exit_code == 0, result.output
+    assert env.captured["session"] == "last-one"
+    assert env.captured["fork"] is True
+    assert env.captured["continue_session"] is False
+
+
+def test_continue_and_fork_without_a_session_start_a_new_one(env, monkeypatch):
+    monkeypatch.setattr(
+        "praisonai_code.cli.state.project_sessions.find_last_session", lambda *a, **k: None
+    )
+
+    result = CliRunner().invoke(run_cmd.app, ["--continue", "--fork", "hi"])
+
+    assert result.exit_code == 0, result.output
+    assert (env.captured["session"], env.captured["fork"]) == (None, False)
+    assert env.captured["continue_session"] is True
+
+
+@pytest.mark.parametrize("args", [["--fork", "hi"], ["--continue", "--session", "a", "--fork", "hi"]])
+def test_fork_still_needs_exactly_one_source(env, args):
+    result = CliRunner().invoke(run_cmd.app, args)
+
+    assert result.exit_code == 1
+    assert not env.captured
