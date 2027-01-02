@@ -43,6 +43,29 @@ def safe_sandbox_path(temp_dir: str | None, path: str) -> str | None:
     return candidate
 
 
+def list_in_sandbox(temp_dir: str | None, path: str = "/") -> list[str]:
+    """List the files below *path* as sandbox paths; empty when refused or missing.
+
+    The walked folder and the sandbox folder are both resolved, so the results
+    stay relative when the sandbox folder is reached through a link (as it is
+    on macOS).
+    """
+    start = safe_sandbox_path(temp_dir, path)
+    if start is None or not os.path.exists(start):
+        return []
+    try:
+        root_dir = os.path.realpath(temp_dir)
+        files = []
+        for root, _dirs, names in os.walk(os.path.realpath(start)):
+            for name in names:
+                rel = os.path.relpath(os.path.join(root, name), root_dir)
+                if rel != ".." and not rel.startswith(".." + os.sep):  # only below the sandbox folder
+                    files.append("/" + rel)
+        return files
+    except Exception:
+        return []
+
+
 def _components(path: str) -> list | None:
     """Split a caller path into components, rejecting anything that climbs."""
     parts = [p for p in path.lstrip("/").split("/") if p not in ("", ".")]

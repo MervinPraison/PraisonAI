@@ -633,24 +633,9 @@ class SubprocessSandbox:
         path: str = "/",
     ) -> List[str]:
         """List files in a sandbox directory."""
-        from ._compat import safe_sandbox_path
-        
-        full_path = safe_sandbox_path(self._temp_dir, path)
-        if full_path is None or not os.path.exists(full_path):
-            return []
-        
-        try:
-            files = []
-            for root, dirs, filenames in os.walk(full_path):
-                for filename in filenames:
-                    rel_path = os.path.relpath(
-                        os.path.join(root, filename),
-                        self._temp_dir,
-                    )
-                    files.append("/" + rel_path)
-            return files
-        except Exception:
-            return []
+        from ._compat import list_in_sandbox
+
+        return list_in_sandbox(self._temp_dir, path)
     
     def get_status(self) -> Dict[str, Any]:
         """Get sandbox status information."""
