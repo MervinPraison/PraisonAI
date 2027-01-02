@@ -104,6 +104,8 @@ def test_global_file_is_lowest_precedence(project, monkeypatch, tmp_path):
     (home / ".praisonai").mkdir(parents=True)
     (home / ".praisonai" / "AGENTS.md").write_text("GLOBAL")
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    # The global file is read from PRAISONAI_HOME when that is set.
+    monkeypatch.delenv("PRAISONAI_HOME", raising=False)
 
     (root / "AGENTS.md").write_text("ROOT")
 
