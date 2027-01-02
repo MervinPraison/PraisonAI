@@ -100,10 +100,12 @@ class GitManager:
         if self.verbose:
             logger.debug(f"Running: {' '.join(cmd)}")
         
+        # Git writes UTF-8, while Windows defaults text mode to the system code page.
         result = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             cwd=self.repo_path
         )
         
