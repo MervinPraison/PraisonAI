@@ -575,6 +575,43 @@ class BotHandler:
         self._print_startup_info(platform.capitalize(), capabilities)
         _run_bot(bot)
 
+    def _run_chat_bot(
+        self,
+        adapter_class: type,
+        label: str,
+        token: str,
+        agent_file: Optional[str],
+        capabilities: Optional[BotCapabilities],
+        agent_config_dict: Optional[Dict[str, Any]],
+        *,
+        config_options: Optional[Dict[str, Any]] = None,
+        **adapter_options: Any,
+    ) -> None:
+        """Build and run a Telegram, Discord or Slack bot from the parsed options.
+
+        ``config_options`` are further ``BotConfig`` fields; ``adapter_options``
+        go to the adapter's constructor only.
+        """
+        agent = self._load_agent(agent_file, capabilities, agent_config_dict=agent_config_dict)
+
+        from praisonaiagents.bots import BotConfig
+        bot_config = with_settings(BotConfig(
+            token=token,
+            group_policy=capabilities.group_policy if capabilities else "mention_only",
+            allow_silence=capabilities.allow_silence if capabilities else False,
+            silence_token=capabilities.silence_token if capabilities else None,
+            **(config_options or {}),
+            **self._policy_kwargs(capabilities),
+        ), capabilities.channel if capabilities else {})
+
+        bot = adapter_class(token=token, agent=agent, config=bot_config, **adapter_options)
+
+        if capabilities and capabilities.streaming_config is not None:
+            bot.configure_streaming(capabilities.streaming_config)
+        self._print_startup_info(label, capabilities, policy_applied=True)
+
+        _run_bot(bot)
+
     def start_telegram(
         self,
         token: Optional[str] = None,
@@ -608,27 +645,13 @@ class BotHandler:
                 "Install with: pip install python-telegram-bot",
             )
         
-        agent = self._load_agent(agent_file, capabilities, agent_config_dict=agent_config_dict)
-        
-        # Create bot config with streaming settings
-        from praisonaiagents.bots import BotConfig
-        bot_config = with_settings(BotConfig(
-            token=token,
-            streaming=capabilities.stream if capabilities else False,
-            stream_edit_interval_ms=capabilities.stream_edit_interval if capabilities else 700,
-            group_policy=capabilities.group_policy if capabilities else "mention_only",
-            allow_silence=capabilities.allow_silence if capabilities else False,
-            silence_token=capabilities.silence_token if capabilities else None,
-            **self._policy_kwargs(capabilities),
-        ), capabilities.channel if capabilities else {})
-        
-        bot = TelegramBot(token=token, agent=agent, config=bot_config)
-        
-        if capabilities and capabilities.streaming_config is not None:
-            bot.configure_streaming(capabilities.streaming_config)
-        self._print_startup_info("Telegram", capabilities, policy_applied=True)
-        
-        _run_bot(bot)
+        self._run_chat_bot(
+            TelegramBot, "Telegram", token, agent_file, capabilities, agent_config_dict,
+            config_options={
+                "streaming": capabilities.stream if capabilities else False,
+                "stream_edit_interval_ms": capabilities.stream_edit_interval if capabilities else 700,
+            },
+        )
     
     def start_discord(
         self,
@@ -662,25 +685,9 @@ class BotHandler:
                 "Install with: pip install discord.py",
             )
         
-        agent = self._load_agent(agent_file, capabilities, agent_config_dict=agent_config_dict)
-        
-        # Create bot config with group and silence settings
-        from praisonaiagents.bots import BotConfig
-        bot_config = with_settings(BotConfig(
-            token=token,
-            group_policy=capabilities.group_policy if capabilities else "mention_only",
-            allow_silence=capabilities.allow_silence if capabilities else False,
-            silence_token=capabilities.silence_token if capabilities else None,
-            **self._policy_kwargs(capabilities),
-        ), capabilities.channel if capabilities else {})
-        
-        bot = DiscordBot(token=token, agent=agent, config=bot_config)
-        
-        if capabilities and capabilities.streaming_config is not None:
-            bot.configure_streaming(capabilities.streaming_config)
-        self._print_startup_info("Discord", capabilities, policy_applied=True)
-        
-        _run_bot(bot)
+        self._run_chat_bot(
+            DiscordBot, "Discord", token, agent_file, capabilities, agent_config_dict,
+        )
     
     def start_slack(
         self,
@@ -731,10 +738,6 @@ class BotHandler:
                 "Install with: pip install slack-bolt",
             )
         
-        agent = self._load_agent(agent_file, capabilities, agent_config_dict=agent_config_dict)
-        
-        # Create bot config with group and silence settings
-        from praisonaiagents.bots import BotConfig
         # NOTE: ``app_token`` is deliberately NOT passed to ``BotConfig`` — it
         # is not one of its fields and doing so raised
         # ``TypeError: BotConfig.__init__() got an unexpected keyword argument
@@ -743,21 +746,10 @@ class BotHandler:
         # been the same defect one layer along: nothing reads it. Socket Mode
         # reads ``SlackBot._app_token``, which the adapter's own constructor
         # parameter below sets.
-        bot_config = with_settings(BotConfig(
-            token=token,
-            group_policy=capabilities.group_policy if capabilities else "mention_only",
-            allow_silence=capabilities.allow_silence if capabilities else False,
-            silence_token=capabilities.silence_token if capabilities else None,
-            **self._policy_kwargs(capabilities),
-        ), capabilities.channel if capabilities else {})
-        
-        bot = SlackBot(token=token, app_token=app_token, agent=agent, config=bot_config)
-        
-        if capabilities and capabilities.streaming_config is not None:
-            bot.configure_streaming(capabilities.streaming_config)
-        self._print_startup_info("Slack", capabilities, policy_applied=True)
-        
-        _run_bot(bot)
+        self._run_chat_bot(
+            SlackBot, "Slack", token, agent_file, capabilities, agent_config_dict,
+            app_token=app_token,
+        )
     
     def start_whatsapp(
         self,
