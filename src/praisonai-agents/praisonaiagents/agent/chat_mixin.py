@@ -3064,6 +3064,16 @@ class ChatMixin:
             self.__dict__.pop(slot, None)
             self.__dict__.pop(f"{slot}_key", None)
 
+    def _proactive_compaction_config(self):
+        """Return the opted-in proactive compaction setting, or None when disabled."""
+        execution_cfg = getattr(self, "execution", None)
+        setting = (
+            getattr(execution_cfg, "proactive_compaction", False)
+            if execution_cfg is not None
+            else False
+        )
+        return setting if setting else None
+
     def _get_or_create_compactor(
         self,
         *,
@@ -3074,15 +3084,47 @@ class ChatMixin:
         llm_summarize_fn: Any = None,
         slot: str = "_agent_compactor",
     ):
-        """Reuse a per-agent ContextCompactor across turns so precomputed summaries persist."""
+        """Create a compactor; reuse across turns only when proactive compaction is opted in."""
         from ..compaction import ContextCompactor
         from ..compaction.strategy import CompactionStrategy
 
         resolved_strategy = strategy if strategy is not None else CompactionStrategy.TRUNCATE
+        ctor_kwargs: Dict[str, Any] = {"max_tokens": max_tokens}
+        if target_tokens is not None:
+            ctor_kwargs["target_tokens"] = target_tokens
+        if preserve_recent is not None:
+            ctor_kwargs["preserve_recent"] = preserve_recent
+        if strategy is not None:
+            ctor_kwargs["strategy"] = resolved_strategy
+        if llm_summarize_fn is not None or slot == "_explicit_compactor":
+            ctor_kwargs["llm_summarize_fn"] = llm_summarize_fn
+
+        proactive_cfg = self._proactive_compaction_config()
+        if proactive_cfg is None:
+            # Default (opt-in off): drop any stale cached compactor and return a
+            # fresh instance, preserving baseline behavior with zero shared state.
+            old = self.__dict__.pop(slot, None)
+            self.__dict__.pop(f"{slot}_key", None)
+            if old is not None:
+                cancel = getattr(old, "cancel_precompute", None)
+                if cancel is not None:
+                    cancel()
+            return ContextCompactor(**ctor_kwargs)
+
         strategy_val = (
             resolved_strategy.value
             if isinstance(resolved_strategy, CompactionStrategy)
             else str(resolved_strategy)
+        )
+        proactive_key = (
+            True
+            if proactive_cfg is True
+            else (
+                getattr(proactive_cfg, "precompute_lead_pct", None),
+                getattr(proactive_cfg, "prompt_cache_ttl_seconds", None),
+                getattr(proactive_cfg, "cache_margin_seconds", None),
+                getattr(proactive_cfg, "max_precompute_failures", None),
+            )
         )
         key = (
             ContextCompactor,
@@ -3091,6 +3133,7 @@ class ChatMixin:
             preserve_recent,
             strategy_val,
             llm_summarize_fn is not None,
+            proactive_key,
         )
         cache_attr = f"{slot}_key"
         compactor = getattr(self, slot, None)
@@ -3099,16 +3142,27 @@ class ChatMixin:
                 cancel = getattr(compactor, "cancel_precompute", None)
                 if cancel is not None:
                     cancel()
-            ctor_kwargs: Dict[str, Any] = {"max_tokens": max_tokens}
-            if target_tokens is not None:
-                ctor_kwargs["target_tokens"] = target_tokens
-            if preserve_recent is not None:
-                ctor_kwargs["preserve_recent"] = preserve_recent
-            if strategy is not None:
-                ctor_kwargs["strategy"] = resolved_strategy
-            if llm_summarize_fn is not None or slot == "_explicit_compactor":
-                ctor_kwargs["llm_summarize_fn"] = llm_summarize_fn
             compactor = ContextCompactor(**ctor_kwargs)
+            cfg = getattr(compactor, "config", None)
+            if cfg is not None:
+                cfg.proactive_precompute = True
+                if proactive_cfg is not True:
+                    for attr in (
+                        "precompute_lead_pct",
+                        "prompt_cache_ttl_seconds",
+                        "cache_margin_seconds",
+                        "max_precompute_failures",
+                    ):
+                        if hasattr(proactive_cfg, attr):
+                            setattr(cfg, attr, getattr(proactive_cfg, attr))
+                # Never carry iterative summary state across turns on a cached
+                # compactor: callers like BotSessionManager swap or replace
+                # chat_history directly between users/sessions.
+                cfg.enable_iterative_summary = False
+            if hasattr(compactor, "_previous_summary"):
+                compactor._previous_summary = None
+            if hasattr(compactor, "_previous_summary_global_idx"):
+                compactor._previous_summary_global_idx = 0
             setattr(self, slot, compactor)
             setattr(self, cache_attr, key)
         elif llm_summarize_fn is not None:
@@ -3116,7 +3170,9 @@ class ChatMixin:
         return compactor
 
     def _maybe_precompute_for_budget(self, messages, budget_result, policy) -> None:
-        """Schedule off-critical-path summary precomputation when approaching trigger_at."""
+        """Schedule off-critical-path summary precomputation when opted in and approaching trigger_at."""
+        if self._proactive_compaction_config() is None:
+            return
         from ..compaction.strategy import CompactionStrategy as LegacyStrategy
 
         strategy = LegacyStrategy.from_policy_value(policy.strategy.value)
@@ -10410,12 +10466,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             )
             
             if not _compactor.needs_compaction(messages):
-                should_pre = getattr(_compactor, "should_precompute", None)
-                if should_pre is not None and should_pre(messages):
-                    _compactor.precompute(
-                        messages,
-                        cancel_token=self._active_compaction_cancel_token(),
-                    )
+                if self._proactive_compaction_config() is not None:
+                    should_pre = getattr(_compactor, "should_precompute", None)
+                    if should_pre is not None and should_pre(messages):
+                        _compactor.precompute(
+                            messages,
+                            cancel_token=self._active_compaction_cancel_token(),
+                        )
                 return False
                 
             # Execute BEFORE_COMPACTION hook
@@ -10495,9 +10552,14 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             
             # Create LLM summarization function if strategy is LLM_SUMMARIZE
             _llm_fn = None
+            _proactive_enabled = self._proactive_compaction_config() is not None
             if _strategy == CompactionStrategy.LLM_SUMMARIZE:
                 try:
-                    _llm_fn = self._create_llm_summarize_function()
+                    _llm_fn = (
+                        self._create_llm_summarize_function(sync_rate_limit=True)
+                        if _proactive_enabled
+                        else self._create_llm_summarize_function()
+                    )
                 except Exception as e:
                     logger.warning(f"Failed to create LLM summarize function: {e}")
             
@@ -10509,12 +10571,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             )
             
             if not _compactor.needs_compaction(messages):
-                should_pre = getattr(_compactor, "should_precompute", None)
-                if should_pre is not None and should_pre(messages):
-                    _compactor.precompute(
-                        messages,
-                        cancel_token=self._active_compaction_cancel_token(),
-                    )
+                if self._proactive_compaction_config() is not None:
+                    should_pre = getattr(_compactor, "should_precompute", None)
+                    if should_pre is not None and should_pre(messages):
+                        _compactor.precompute(
+                            messages,
+                            cancel_token=self._active_compaction_cancel_token(),
+                        )
                 return False
                 
             # Execute BEFORE_COMPACTION hook

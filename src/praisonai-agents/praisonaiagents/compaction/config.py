@@ -70,8 +70,8 @@ class CompactionConfig:
     enable_iterative_summary: bool = True  # Build on previous summaries instead of starting from scratch
     max_inline_images: Optional[int] = None  # Offload older inline images beyond newest N (None = keep all)
 
-    # Proactive background precomputation and prompt-cache awareness
-    proactive_precompute: bool = True  # Precompute summary off the critical path before ceiling
+    # Proactive background precomputation and prompt-cache awareness (opt-in)
+    proactive_precompute: bool = False  # Precompute summary off the critical path before ceiling
     precompute_lead_pct: float = 0.10  # Lead margin below ceiling (fraction of max_tokens, 0 disables)
     prompt_cache_ttl_seconds: float = 300.0  # Assumed provider prompt-cache TTL (seconds)
     cache_margin_seconds: float = 60.0  # Remaining cache lifetime above which a cache is treated as fresh

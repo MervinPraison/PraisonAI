@@ -202,7 +202,7 @@ class ContextCompactor:
         self._in_flight_loop: Optional[asyncio.AbstractEventLoop] = None
         self._in_flight_thread: Optional[threading.Thread] = None
         self._in_flight_cancel: Optional[threading.Event] = None
-        self._settling_tasks: List[asyncio.Task] = []
+        self._in_flight_cancel_sent: Optional[threading.Event] = None
         self._settling_threads: List[threading.Thread] = []
         self._precompute_failures: int = 0
         self._cache_established_at: Optional[float] = None
@@ -238,7 +238,7 @@ class ContextCompactor:
         clone._in_flight_loop = None
         clone._in_flight_thread = None
         clone._in_flight_cancel = None
-        clone._settling_tasks = []
+        clone._in_flight_cancel_sent = None
         clone._settling_threads = []
         clone._precompute_failures = 0
         clone._cache_established_at = None
@@ -592,11 +592,17 @@ class ContextCompactor:
         proactive: bool = False,
     ) -> Optional[Tuple[List[Dict[str, Any]], int]]:
         """Validate ``entry`` against ``messages`` and return ``(compacted, kept_recent)`` or None."""
+        current_prev_idx = (
+            self._previous_summary_global_idx if self.config.enable_iterative_summary else 0
+        )
+        current_prev_summary = (
+            self._previous_summary if self.config.enable_iterative_summary else None
+        )
         if (
             entry.strategy != self._strategy_value()
             or entry.focus_topic != focus_topic
-            or entry.prev_summary_idx != self._previous_summary_global_idx
-            or entry.prev_summary_hash != self._hash_text(self._previous_summary)
+            or entry.prev_summary_idx != current_prev_idx
+            or entry.prev_summary_hash != self._hash_text(current_prev_summary)
         ):
             return None
 
@@ -659,7 +665,7 @@ class ContextCompactor:
             self._precompute_failures = 0
 
         self._used_previous_summary = entry.used_previous_summary
-        if entry.summary_written:
+        if entry.summary_written and self.config.enable_iterative_summary:
             self._previous_summary = entry.raw_summary
             self._previous_summary_global_idx = len(compacted) - kept_recent
         return compacted
@@ -693,8 +699,9 @@ class ContextCompactor:
         if self.has_ready_precomputed(messages, focus_topic=focus_topic):
             return False
 
-        _, _, cut, to_summarize, _ = self._split_for_summary(messages)
-        if cut <= 0 or (not to_summarize and not self._previous_summary):
+        _, _, cut, to_summarize, used_previous = self._split_for_summary(messages)
+        active_prev_summary = self._previous_summary if used_previous else None
+        if cut <= 0 or (not to_summarize and not active_prev_summary):
             return False
         # Cache lifetime is intentionally not used to block background precompute
         # inside the lead zone: precomputing reads a snapshot without rewriting
@@ -735,17 +742,22 @@ class ContextCompactor:
         _, other_msgs, cut, to_summarize, used_previous = self._split_for_summary(
             processed_messages
         )
-        if cut <= 0 or (not to_summarize and not self._previous_summary):
+        prev_idx = (
+            self._previous_summary_global_idx if self.config.enable_iterative_summary else 0
+        )
+        prev_summary = self._previous_summary if used_previous else None
+        if cut <= 0 or (not to_summarize and not prev_summary):
             return False
 
         prefix_key = self._compute_prefix_key(other_msgs[:cut])
         strategy_val = self._strategy_value()
-        prev_idx = self._previous_summary_global_idx
-        prev_summary = self._previous_summary
-        prev_hash = self._hash_text(prev_summary)
+        prev_hash = self._hash_text(
+            self._previous_summary if self.config.enable_iterative_summary else None
+        )
         # Snapshot the older messages so caller mutations never race with the worker.
         older_snapshot = [dict(m) for m in to_summarize]
         cancel_event = threading.Event()
+        cancel_sent = threading.Event()
 
         with self._precompute_lock:
             if self._precompute_failures >= self.config.max_precompute_failures:
@@ -764,6 +776,7 @@ class ContextCompactor:
                 return False
             self._in_flight_key = prefix_key
             self._in_flight_cancel = cancel_event
+            self._in_flight_cancel_sent = cancel_sent
 
         def _is_cancelled() -> bool:
             return cancel_event.is_set() or _token_is_cancelled(cancel_token)
@@ -807,7 +820,7 @@ class ContextCompactor:
                     self._in_flight_loop = None
                     self._in_flight_thread = None
                     self._in_flight_cancel = None
-                self._settling_tasks = [t for t in self._settling_tasks if not t.done()]
+                    self._in_flight_cancel_sent = None
                 self._settling_threads = [
                     th for th in self._settling_threads
                     if th.is_alive() and th is not threading.current_thread()
@@ -822,20 +835,31 @@ class ContextCompactor:
 
         async def _await_cancellable(coro: Awaitable[Any]) -> Any:
             inner = asyncio.create_task(coro)
-            watcher = None
-            if cancel_token is not None:
-                async def _watch() -> None:
-                    while not inner.done():
-                        if _is_cancelled():
-                            inner.cancel()
-                            return
-                        await asyncio.sleep(0.02)
+            with self._precompute_lock:
+                if self._in_flight_cancel is cancel_event:
+                    self._in_flight_loop = asyncio.get_running_loop()
+                    self._in_flight_task = inner
 
-                watcher = asyncio.create_task(_watch())
+            async def _watch() -> None:
+                while not inner.done():
+                    if _is_cancelled():
+                        if not cancel_sent.is_set():
+                            cancel_sent.set()
+                            inner.cancel()
+                        return
+                    await asyncio.sleep(0.02)
+
+            watcher = asyncio.create_task(_watch())
             try:
                 return await inner
+            except asyncio.CancelledError:
+                if not inner.done():
+                    inner.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await inner
+                raise
             finally:
-                if watcher is not None and not watcher.done():
+                if not watcher.done():
                     watcher.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await watcher
@@ -892,19 +916,9 @@ class ContextCompactor:
             finally:
                 _cleanup()
 
-        try:
-            running_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            running_loop = None
-
-        if running_loop is not None:
-            task = running_loop.create_task(_async_worker())
-            with self._precompute_lock:
-                if self._in_flight_cancel is cancel_event:
-                    self._in_flight_loop = running_loop
-                    self._in_flight_task = task
-            return True
-
+        # Always run on a dedicated daemon worker thread (with its own private
+        # event loop for async summarisers) so per-turn ``asyncio.run()``
+        # shutdowns do not cancel and waste in-flight background summaries.
         ctx = contextvars.copy_context()
         thread = threading.Thread(
             target=ctx.run,
@@ -923,13 +937,12 @@ class ContextCompactor:
         with self._precompute_lock:
             had_work = self._in_flight_key is not None or self._in_flight_cancel is not None
             cancel_event = self._in_flight_cancel
+            cancel_sent = self._in_flight_cancel_sent
             task = self._in_flight_task
             loop = self._in_flight_loop
             thread = self._in_flight_thread
             if cancel_event is not None:
                 cancel_event.set()
-            if task is not None and not task.done():
-                self._settling_tasks.append(task)
             if thread is not None and thread.is_alive():
                 self._settling_threads.append(thread)
             self._in_flight_key = None
@@ -937,14 +950,18 @@ class ContextCompactor:
             self._in_flight_loop = None
             self._in_flight_thread = None
             self._in_flight_cancel = None
+            self._in_flight_cancel_sent = None
         if task is not None and not task.done():
-            try:
-                if loop is not None and not loop.is_closed():
-                    loop.call_soon_threadsafe(task.cancel)
-                else:
-                    task.cancel()
-            except RuntimeError:
-                logger.debug("Precompute loop already closed during cancel", exc_info=True)
+            if cancel_sent is None or not cancel_sent.is_set():
+                if cancel_sent is not None:
+                    cancel_sent.set()
+                try:
+                    if loop is not None and not loop.is_closed():
+                        loop.call_soon_threadsafe(task.cancel)
+                    else:
+                        task.cancel()
+                except RuntimeError:
+                    logger.debug("Precompute loop already closed during cancel", exc_info=True)
         return had_work
 
     def wait_for_precompute(self, timeout: Optional[float] = None) -> bool:
@@ -965,19 +982,13 @@ class ContextCompactor:
             return self._in_flight_key is None and not self._settling_threads
 
     async def wait_for_precompute_async(self, timeout: Optional[float] = None) -> bool:
-        """Await any in-flight or cancelling precompute task or thread to settle."""
+        """Await any in-flight or cancelling precompute worker thread to settle."""
         deadline = None if timeout is None else time.monotonic() + timeout
-        current_loop = asyncio.get_running_loop()
         with self._precompute_lock:
-            tasks = list(self._settling_tasks)
-            if self._in_flight_task is not None and self._in_flight_task not in tasks:
-                tasks.append(self._in_flight_task)
             threads = list(self._settling_threads)
             if self._in_flight_thread is not None and self._in_flight_thread not in threads:
                 threads.append(self._in_flight_thread)
 
-        # Wait on thread-backed workers via thread.join so we never try to await
-        # an asyncio.Task owned by a worker thread's private event loop.
         for thread in threads:
             if thread.is_alive():
                 remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
@@ -985,29 +996,9 @@ class ContextCompactor:
                 if thread.is_alive():
                     return False
 
-        for task in tasks:
-            if task.done():
-                continue
-            try:
-                if task.get_loop() is not current_loop:
-                    continue
-            except Exception:
-                logger.debug("Could not inspect precompute task loop", exc_info=True)
-                continue
-            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-            try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
-            except asyncio.TimeoutError:
-                return False
-            except asyncio.CancelledError:
-                # A cancelled background task has settled once shield returns CancelledError
-                if not task.done():
-                    return False
-
         with self._precompute_lock:
-            self._settling_tasks = [t for t in self._settling_tasks if not t.done()]
             self._settling_threads = [th for th in self._settling_threads if th.is_alive()]
-        return True
+            return self._in_flight_key is None and not self._settling_threads
 
     def needs_compaction(
         self,
@@ -1943,14 +1934,16 @@ class ContextCompactor:
 
         result = list(system_msgs)
         summary_msg, raw_summary, summary_written = self._build_llm_sync_summary_unit(
-            to_summarize, focus_topic, used_previous, self._previous_summary
+            to_summarize,
+            focus_topic,
+            used_previous,
+            self._previous_summary if used_previous else None,
         )
         if summary_msg is not None:
             result.append(summary_msg)
-        if summary_written:
-            self._previous_summary = raw_summary
         result.extend(recent)
-        if summary_written:
+        if summary_written and self.config.enable_iterative_summary:
+            self._previous_summary = raw_summary
             # Baseline for the NEXT iterative pass is the length of the
             # compacted list we return (system + summary + recent) minus the
             # kept recent tail, NOT len(messages) of the pre-compaction input.
@@ -1976,14 +1969,16 @@ class ContextCompactor:
 
         result = list(system_msgs)
         summary_msg, raw_summary, summary_written = await self._build_llm_async_summary_unit(
-            older, focus_topic, used_previous, self._previous_summary
+            older,
+            focus_topic,
+            used_previous,
+            self._previous_summary if used_previous else None,
         )
         if summary_msg is not None:
             result.append(summary_msg)
-        if summary_written:
-            self._previous_summary = raw_summary
         result.extend(recent)
-        if summary_written:
+        if summary_written and self.config.enable_iterative_summary:
+            self._previous_summary = raw_summary
             # Baseline for the NEXT iterative pass is the length of the
             # compacted list we return minus the kept recent tail.
             self._previous_summary_global_idx = len(result) - len(recent)

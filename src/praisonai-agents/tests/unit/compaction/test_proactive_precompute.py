@@ -1,17 +1,17 @@
 """Unit tests for proactive, cache-aware background compaction precomputation (Issue #9104).
 
 Covers:
-- CompactionConfig lead-margin / cache-margin defaults and validation
-- Off-critical-path background precomputation (sync thread & async task paths)
+- Opt-in defaults on CompactionConfig, ExecutionConfig, Agent, and LLM
+- Off-critical-path background precomputation on a dedicated daemon worker thread
+- Survival across per-turn asyncio.run() event-loop boundaries
 - Zero-stall swap on exact boundary match AND on multi-turn prefix growth
-- Stale / diverged prefix discard and synchronous fallback
+- Stale / diverged prefix discard, history swaps (BotSessionManager), and history replacement
 - Non-blocking fallback when background precompute is still in flight
 - Single in-flight cap and consecutive failure cap (anti-thrashing)
 - Cooperative cancellation via InterruptController and cancel_precompute()
-- Prompt-cache lifetime awareness (deferring prefix rewrites while cache is fresh,
-  proactive swap at cache expiry, and LLM._collect_token_metrics integration)
-- Run-loop integration in LLM._manage_context_in_loop and Agent._apply_context_compaction
-  preserving BEFORE_COMPACTION / AFTER_COMPACTION hooks
+- Opt-in prompt-cache awareness in Compactor and LLM._manage_context_in_loop
+  (including reserved output-token limit enforcement before early returns)
+- Run-loop integration preserving BEFORE_COMPACTION / AFTER_COMPACTION hooks
 """
 
 import asyncio
@@ -20,7 +20,7 @@ import copy
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -28,15 +28,16 @@ from praisonaiagents.agent.interrupt import InterruptController
 from praisonaiagents.compaction.compactor import ContextCompactor
 from praisonaiagents.compaction.config import CompactionConfig
 from praisonaiagents.compaction.strategy import CompactionStrategy
+from praisonaiagents.config.feature_configs import ExecutionConfig
 
 
-def _make_messages(n_turns: int, body_repeat: int = 25):
+def _make_messages(n_turns: int, body_repeat: int = 25, prefix: str = "Turn"):
     """Build a conversation with deterministic, compressible turns."""
     messages = [{"role": "system", "content": "You are a coding assistant."}]
     for i in range(n_turns):
         messages.append({
             "role": "user",
-            "content": f"Turn {i}: update module_{i}.py " + ("context " * body_repeat),
+            "content": f"{prefix} {i}: update module_{i}.py " + ("context " * body_repeat),
         })
         messages.append({
             "role": "assistant",
@@ -45,35 +46,65 @@ def _make_messages(n_turns: int, body_repeat: int = 25):
     return messages
 
 
-def _make_llm():
+def _make_llm(*, cache_aware: bool = False):
     """Construct an LLM instance without invoking heavy __init__."""
     from praisonaiagents.llm.llm import LLM
 
     llm = LLM.__new__(LLM)
-    llm.model = "gpt-4o"
+    llm.model = "gpt-4"
     llm._in_loop_compaction = True
+    llm._cache_aware_compaction = cache_aware
     llm._clear_threshold_pct = 0.5
     llm._compact_threshold_pct = 0.8
     llm._loop_compactor = None
     llm._loop_compactor_model = None
     llm._loop_managed_tokens = {}
-    llm._last_prompt_cache_at = None
+    llm._loop_cache_activity = {}
+    llm._active_loop_conv_key_var = contextvars.ContextVar(
+        "test_llm_loop_conv_key", default=None
+    )
     return llm
 
 
 # =============================================================================
-# Config defaults & validation
+# Config defaults, opt-in switch & validation
 # =============================================================================
 
 
 class TestProactiveConfig:
-    def test_defaults_are_backward_compatible_and_enabled(self):
+    def test_defaults_are_opt_in_and_backward_compatible(self):
         cfg = CompactionConfig()
-        assert cfg.proactive_precompute is True
+        assert cfg.proactive_precompute is False
         assert cfg.precompute_lead_pct == pytest.approx(0.10)
         assert cfg.prompt_cache_ttl_seconds == pytest.approx(300.0)
         assert cfg.cache_margin_seconds == pytest.approx(60.0)
         assert cfg.max_precompute_failures == 2
+
+        exec_cfg = ExecutionConfig()
+        assert exec_cfg.proactive_compaction is False
+
+    def test_execution_config_proactive_compaction_roundtrip(self):
+        custom = CompactionConfig(
+            proactive_precompute=True,
+            precompute_lead_pct=0.15,
+            prompt_cache_ttl_seconds=240.0,
+            cache_margin_seconds=45.0,
+            max_precompute_failures=3,
+        )
+        cfg = ExecutionConfig(
+            context_compaction=True,
+            compaction_strategy=CompactionStrategy.LLM_SUMMARIZE,
+            proactive_compaction=custom,
+        )
+        restored = ExecutionConfig.from_dict(cfg.to_dict())
+        assert isinstance(restored.proactive_compaction, CompactionConfig)
+        assert restored.proactive_compaction.precompute_lead_pct == pytest.approx(0.15)
+        assert restored.proactive_compaction.prompt_cache_ttl_seconds == pytest.approx(240.0)
+        assert restored.proactive_compaction.cache_margin_seconds == pytest.approx(45.0)
+        assert restored.proactive_compaction.max_precompute_failures == 3
+
+        bool_cfg = ExecutionConfig(proactive_compaction=True)
+        assert ExecutionConfig.from_dict(bool_cfg.to_dict()).proactive_compaction is True
 
     @pytest.mark.parametrize(
         "kwargs",
@@ -90,9 +121,92 @@ class TestProactiveConfig:
         with pytest.raises(ValueError):
             CompactionConfig(**kwargs)
 
+    def test_agent_proactive_compaction_opt_in_switch(self):
+        from praisonaiagents import Agent
+
+        default_agent = Agent(
+            name="default-agent",
+            instructions="Be concise",
+            llm="gpt-4",
+            output="silent",
+        )
+        assert default_agent.execution.proactive_compaction is False
+        assert default_agent._proactive_compaction_config() is None
+        c1 = default_agent._get_or_create_compactor(
+            max_tokens=1000,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            slot="_explicit_compactor",
+        )
+        c2 = default_agent._get_or_create_compactor(
+            max_tokens=1000,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            slot="_explicit_compactor",
+        )
+        # Default (opt-in off) returns a fresh compactor every time with precompute disabled
+        assert c1 is not c2
+        assert c1.config.proactive_precompute is False
+        assert getattr(default_agent, "_explicit_compactor", None) is None
+
+        opt_in_agent = Agent(
+            name="proactive-agent",
+            instructions="Be concise",
+            llm="gpt-4",
+            output="silent",
+            execution=ExecutionConfig(
+                context_compaction=True,
+                compaction_strategy=CompactionStrategy.LLM_SUMMARIZE,
+                proactive_compaction=True,
+            ),
+        )
+        assert opt_in_agent.execution.proactive_compaction is True
+        assert opt_in_agent._proactive_compaction_config() is True
+        p1 = opt_in_agent._get_or_create_compactor(
+            max_tokens=1000,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            slot="_explicit_compactor",
+        )
+        p2 = opt_in_agent._get_or_create_compactor(
+            max_tokens=1000,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            slot="_explicit_compactor",
+        )
+        assert p1 is p2
+        assert p1.config.proactive_precompute is True
+        assert p1.config.enable_iterative_summary is False
+
+        # Passing a custom CompactionConfig also enables proactive compaction with its margins
+        custom_agent = Agent(
+            name="custom-proactive-agent",
+            instructions="Be concise",
+            llm="gpt-4",
+            output="silent",
+            execution=ExecutionConfig(
+                context_compaction=True,
+                compaction_strategy=CompactionStrategy.LLM_SUMMARIZE,
+                proactive_compaction=CompactionConfig(precompute_lead_pct=0.20),
+            ),
+        )
+        pc = custom_agent._get_or_create_compactor(
+            max_tokens=1000,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            slot="_explicit_compactor",
+        )
+        assert pc.config.proactive_precompute is True
+        assert pc.config.precompute_lead_pct == pytest.approx(0.20)
+        assert pc.config.enable_iterative_summary is False
+
+        # Opt-in propagates cache_aware_compaction=True to lazy-built LLM instances
+        opt_in_agent._llm_init_params = {"model": "gpt-4"}
+        opt_in_agent._llm_instance = None
+        assert opt_in_agent._ensure_llm_instance()._cache_aware_compaction is True
+
+        default_agent._llm_init_params = {"model": "gpt-4"}
+        default_agent._llm_instance = None
+        assert default_agent._ensure_llm_instance()._cache_aware_compaction is False
+
 
 # =============================================================================
-# Background precompute & zero-stall swap
+# Background precompute, asyncio.run survival & zero-stall swap
 # =============================================================================
 
 
@@ -100,27 +214,28 @@ class TestBackgroundPrecompute:
     @pytest.mark.asyncio
     async def test_async_precompute_runs_off_critical_path_and_swaps_with_zero_stall(self):
         """Approaching ceiling precomputes in background; crossing ceiling swaps with no extra LLM call."""
-        started = asyncio.Event()
-        release = asyncio.Event()
+        started = threading.Event()
+        release = threading.Event()
         calls = 0
 
         async def slow_summarizer(prompt: str) -> str:
             nonlocal calls
             calls += 1
             started.set()
-            await release.wait()
+            while not release.is_set():
+                await asyncio.sleep(0.01)
             return "Precomputed summary of older turns."
 
         messages_lead = _make_messages(6, body_repeat=20)
         probe = ContextCompactor()
         lead_tokens = probe.count_total_tokens(messages_lead)
-        # Set ceiling slightly above lead_tokens so messages_lead sits in the 10% lead zone
         max_tokens = int(lead_tokens / 0.94)
 
         cfg = CompactionConfig(
             max_tokens=max_tokens,
             target_tokens=int(max_tokens * 0.6),
             preserve_recent=2,
+            proactive_precompute=True,
             precompute_lead_pct=0.10,
         )
         compactor = ContextCompactor(
@@ -134,11 +249,10 @@ class TestBackgroundPrecompute:
         assert compactor.should_precompute(messages_lead)
         scheduled = compactor.precompute(messages_lead)
         assert scheduled is True
-        # Returned before the blocked summarizer was released
         assert not release.is_set()
         assert not compactor.has_ready_precomputed(messages_lead)
 
-        await asyncio.wait_for(started.wait(), timeout=2.0)
+        assert await asyncio.to_thread(started.wait, 2.0)
         # Second precompute while first is in flight is capped (no duplicate call)
         assert compactor.precompute(messages_lead) is False
         assert calls == 1
@@ -155,12 +269,65 @@ class TestBackgroundPrecompute:
         assert compactor.count_total_tokens(messages_over) > max_tokens
 
         compacted, result = await compactor.compact_async(messages_over)
-        assert calls == 1  # Zero additional summarisation call!
+        assert calls == 1
         assert result.used_precomputed is True
         assert "Precomputed summary of older turns." in result.summary
-        # Newly appended turns are preserved verbatim
         assert compacted[-1] == messages_over[-1]
         assert compacted[-2] == messages_over[-2]
+
+    def test_background_precompute_survives_separate_asyncio_run_turns(self):
+        """With one asyncio.run() per turn, Turn 1's background summary is NOT cancelled on loop exit."""
+        calls = 0
+        cancelled = False
+
+        async def slow_summarizer(prompt: str) -> str:
+            nonlocal calls, cancelled
+            calls += 1
+            try:
+                await asyncio.sleep(0.08)
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+            return "Survived across asyncio.run turns."
+
+        messages_lead = _make_messages(6, body_repeat=20)
+        max_tokens = int(ContextCompactor().count_total_tokens(messages_lead) / 0.94)
+        compactor = ContextCompactor(
+            config=CompactionConfig(
+                max_tokens=max_tokens,
+                target_tokens=int(max_tokens * 0.6),
+                preserve_recent=2,
+                proactive_precompute=True,
+                precompute_lead_pct=0.10,
+            ),
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            llm_summarize_fn=slow_summarizer,
+        )
+
+        async def turn_1():
+            assert compactor.precompute(messages_lead) is True
+            # Return immediately while summarizer is still sleeping -> asyncio.run closes this loop!
+
+        asyncio.run(turn_1())
+
+        # Turn 1's event loop is now closed; worker thread must finish cleanly without cancellation
+        assert compactor.wait_for_precompute(timeout=3.0)
+        assert cancelled is False
+        assert calls == 1
+        assert compactor.has_ready_precomputed(messages_lead)
+
+        messages_over = list(messages_lead) + [
+            {"role": "user", "content": "Turn 2 crossing ceiling " + ("extra " * 35)},
+        ]
+
+        async def turn_2():
+            return await compactor.compact_async(messages_over)
+
+        compacted, result = asyncio.run(turn_2())
+        assert calls == 1  # Zero wasted or repeated LLM calls!
+        assert result.used_precomputed is True
+        assert "Survived across asyncio.run turns." in result.summary
+        assert compacted[-1] == messages_over[-1]
 
     def test_sync_precompute_runs_in_background_thread_and_swaps(self):
         """Synchronous callers get thread-based precomputation and zero-stall swap."""
@@ -179,6 +346,7 @@ class TestBackgroundPrecompute:
                 max_tokens=max_tokens,
                 target_tokens=int(max_tokens * 0.6),
                 preserve_recent=2,
+                proactive_precompute=True,
                 precompute_lead_pct=0.10,
             ),
             strategy=CompactionStrategy.LLM_SUMMARIZE,
@@ -200,7 +368,9 @@ class TestBackgroundPrecompute:
 
     def test_below_lead_threshold_does_not_precompute(self):
         compactor = ContextCompactor(
-            config=CompactionConfig(max_tokens=10000, precompute_lead_pct=0.10),
+            config=CompactionConfig(
+                max_tokens=10000, proactive_precompute=True, precompute_lead_pct=0.10
+            ),
             strategy=CompactionStrategy.SUMMARIZE,
         )
         small = _make_messages(2, body_repeat=2)
@@ -210,8 +380,8 @@ class TestBackgroundPrecompute:
     @pytest.mark.asyncio
     async def test_in_flight_precompute_not_ready_falls_back_synchronously(self):
         """If ceiling is reached before background summary finishes, fall back without blocking on it."""
-        bg_started = asyncio.Event()
-        bg_hang = asyncio.Event()
+        bg_started = threading.Event()
+        bg_hang = threading.Event()
         call_num = 0
 
         async def summarizer(prompt: str) -> str:
@@ -219,20 +389,23 @@ class TestBackgroundPrecompute:
             call_num += 1
             if call_num == 1:
                 bg_started.set()
-                await bg_hang.wait()
+                while not bg_hang.is_set():
+                    await asyncio.sleep(0.01)
                 return "never-finishes"
             return "Synchronous fallback summary."
 
         messages = _make_messages(6, body_repeat=20)
         max_tokens = int(ContextCompactor().count_total_tokens(messages) / 0.95)
         compactor = ContextCompactor(
-            config=CompactionConfig(max_tokens=max_tokens, preserve_recent=2),
+            config=CompactionConfig(
+                max_tokens=max_tokens, preserve_recent=2, proactive_precompute=True
+            ),
             strategy=CompactionStrategy.LLM_SUMMARIZE,
             llm_summarize_fn=summarizer,
         )
 
         assert compactor.precompute(messages) is True
-        await asyncio.wait_for(bg_started.wait(), timeout=2.0)
+        assert await asyncio.to_thread(bg_started.wait, 2.0)
 
         # Ceiling crossed while call #1 is still blocked -> falls back immediately to call #2
         messages_over = list(messages) + [
@@ -244,6 +417,8 @@ class TestBackgroundPrecompute:
         assert result.used_precomputed is False
         assert "Synchronous fallback summary." in result.summary
         assert call_num == 2
+        bg_hang.set()
+        await compactor.wait_for_precompute_async(timeout=2.0)
 
     @pytest.mark.asyncio
     async def test_diverged_prefix_discards_stale_precomputed_and_falls_back(self):
@@ -258,7 +433,9 @@ class TestBackgroundPrecompute:
         messages = _make_messages(6, body_repeat=20)
         max_tokens = int(ContextCompactor().count_total_tokens(messages) / 0.95)
         compactor = ContextCompactor(
-            config=CompactionConfig(max_tokens=max_tokens, preserve_recent=2),
+            config=CompactionConfig(
+                max_tokens=max_tokens, preserve_recent=2, proactive_precompute=True
+            ),
             strategy=CompactionStrategy.LLM_SUMMARIZE,
             llm_summarize_fn=summarizer,
         )
@@ -278,6 +455,106 @@ class TestBackgroundPrecompute:
         assert calls == 2
         assert result.used_precomputed is False
         assert "Summary #2" in result.summary
+
+
+# =============================================================================
+# History isolation across swaps & replacements (BotSessionManager regression)
+# =============================================================================
+
+
+class TestHistoryIsolation:
+    @pytest.mark.asyncio
+    async def test_cached_compactor_does_not_leak_summary_across_history_swaps_or_replacements(self):
+        """Swapping chat_history between users (BotSessionManager) or replacing history never leaks summaries."""
+        from praisonaiagents.agent.chat_mixin import ChatMixin
+        from praisonaiagents.hooks import HookEvent
+
+        seen_prompts = []
+
+        async def fake_llm_summarize(prompt: str) -> str:
+            seen_prompts.append(prompt)
+            if "ALICE_SECRET_TOKEN" in prompt:
+                return "Summary for Alice (contains ALICE_SECRET_TOKEN)."
+            if "BOB_FIRST_MESSAGE" in prompt:
+                return "Summary for Bob (includes BOB_FIRST_MESSAGE)."
+            if "CHARLIE_FRESH_MESSAGE" in prompt:
+                return "Summary for Charlie (includes CHARLIE_FRESH_MESSAGE)."
+            return "Generic summary."
+
+        class FakeHookRunner:
+            async def execute(self, event, payload):
+                return []
+
+        alice_history = _make_messages(6, body_repeat=22, prefix="ALICE")
+        alice_history[1]["content"] = "ALICE_SECRET_TOKEN initial request " + ("alpha " * 25)
+        max_tok = int(ContextCompactor().count_total_tokens(alice_history) * 0.75)
+
+        owner = SimpleNamespace(
+            name="bot-agent",
+            llm="gpt-4",
+            chat_history=[],
+            execution=ExecutionConfig(
+                context_compaction=True,
+                compaction_strategy=CompactionStrategy.LLM_SUMMARIZE,
+                proactive_compaction=True,
+                max_context_tokens=max_tok,
+            ),
+            interrupt_controller=InterruptController(),
+            _hook_runner=FakeHookRunner(),
+            _strict_hooks=True,
+            _resolve_compaction_max_tokens=lambda cfg: max_tok,
+            _create_llm_summarize_function=lambda **kw: fake_llm_summarize,
+            _compaction_hook_payload=lambda msgs: SimpleNamespace(messages=msgs),
+            _after_compaction_hook_payload=lambda res: res,
+            _arun_pre_compaction_memory_flush=AsyncMock(return_value=None),
+            _replace_chat_history=lambda msgs: None,
+        )
+        owner._proactive_compaction_config = (
+            ChatMixin._proactive_compaction_config.__get__(owner)
+        )
+        owner._get_or_create_compactor = (
+            ChatMixin._get_or_create_compactor.__get__(owner)
+        )
+        owner._active_compaction_cancel_token = (
+            ChatMixin._active_compaction_cancel_token.__get__(owner)
+        )
+
+        # 1. User Alice compacts on the shared cached compactor
+        assert await ChatMixin._apply_context_compaction_async(
+            owner, alice_history, HookEvent
+        ) is True
+        assert any("ALICE_SECRET_TOKEN" in str(m.get("content", "")) for m in alice_history)
+        assert owner._explicit_compactor._previous_summary is None
+        assert owner._explicit_compactor._previous_summary_global_idx == 0
+
+        # 2. BotSessionManager swaps in User Bob's history directly (without clear_history)
+        bob_history = _make_messages(6, body_repeat=22, prefix="BOB")
+        bob_history[1]["content"] = "BOB_FIRST_MESSAGE unique request " + ("beta " * 25)
+        assert await ChatMixin._apply_context_compaction_async(
+            owner, bob_history, HookEvent
+        ) is True
+
+        # Bob must NOT receive Alice's summary, and Bob's own first message must NOT be dropped!
+        bob_prompt = seen_prompts[-1]
+        assert "ALICE_SECRET_TOKEN" not in bob_prompt
+        assert "BOB_FIRST_MESSAGE" in bob_prompt
+        assert all("ALICE_SECRET_TOKEN" not in str(m.get("content", "")) for m in bob_history)
+        assert any("BOB_FIRST_MESSAGE" in str(m.get("content", "")) for m in bob_history)
+
+        # 3. History deleted and replaced with Charlie's fresh history -> old summaries never return
+        charlie_history = _make_messages(6, body_repeat=22, prefix="CHARLIE")
+        charlie_history[1]["content"] = "CHARLIE_FRESH_MESSAGE new session " + ("gamma " * 25)
+        assert await ChatMixin._apply_context_compaction_async(
+            owner, charlie_history, HookEvent
+        ) is True
+
+        charlie_prompt = seen_prompts[-1]
+        assert "ALICE_SECRET_TOKEN" not in charlie_prompt
+        assert "BOB_FIRST_MESSAGE" not in charlie_prompt
+        assert "CHARLIE_FRESH_MESSAGE" in charlie_prompt
+        assert all("ALICE" not in str(m.get("content", "")) for m in charlie_history)
+        assert all("BOB" not in str(m.get("content", "")) for m in charlie_history)
+        assert any("CHARLIE_FRESH_MESSAGE" in str(m.get("content", "")) for m in charlie_history)
 
 
 # =============================================================================
@@ -301,6 +578,7 @@ class TestFailureCapAndCancellation:
             config=CompactionConfig(
                 max_tokens=max_tokens,
                 preserve_recent=2,
+                proactive_precompute=True,
                 max_precompute_failures=2,
             ),
             strategy=CompactionStrategy.LLM_SUMMARIZE,
@@ -320,8 +598,8 @@ class TestFailureCapAndCancellation:
 
     @pytest.mark.asyncio
     async def test_interrupt_controller_cancels_in_flight_precompute_cleanly(self):
-        started = asyncio.Event()
-        cancelled = asyncio.Event()
+        started = threading.Event()
+        cancelled = threading.Event()
 
         async def slow_summarizer(prompt: str) -> str:
             started.set()
@@ -335,17 +613,19 @@ class TestFailureCapAndCancellation:
         messages = _make_messages(6, body_repeat=20)
         max_tokens = int(ContextCompactor().count_total_tokens(messages) / 0.95)
         compactor = ContextCompactor(
-            config=CompactionConfig(max_tokens=max_tokens, preserve_recent=2),
+            config=CompactionConfig(
+                max_tokens=max_tokens, preserve_recent=2, proactive_precompute=True
+            ),
             strategy=CompactionStrategy.LLM_SUMMARIZE,
             llm_summarize_fn=slow_summarizer,
         )
         controller = InterruptController()
 
         assert compactor.precompute(messages, cancel_token=controller) is True
-        await asyncio.wait_for(started.wait(), timeout=2.0)
+        assert await asyncio.to_thread(started.wait, 2.0)
 
         controller.request("user_stop")
-        await asyncio.wait_for(cancelled.wait(), timeout=2.0)
+        assert await asyncio.to_thread(cancelled.wait, 2.0)
         await compactor.wait_for_precompute_async(timeout=2.0)
 
         # Cancellation drops the result cleanly without penalizing the failure counter
@@ -356,7 +636,9 @@ class TestFailureCapAndCancellation:
         controller = InterruptController()
         controller.request("already_stopped")
         compactor = ContextCompactor(
-            config=CompactionConfig(max_tokens=50, preserve_recent=1),
+            config=CompactionConfig(
+                max_tokens=50, preserve_recent=1, proactive_precompute=True
+            ),
             strategy=CompactionStrategy.SUMMARIZE,
         )
         assert compactor.precompute(_make_messages(6), cancel_token=controller) is False
@@ -372,36 +654,35 @@ class TestCacheAwareCompaction:
         messages = _make_messages(6, body_repeat=20)
         tokens = ContextCompactor().count_total_tokens(messages)
         cfg = CompactionConfig(
-            max_tokens=tokens - 20,  # soft ceiling crossed
+            max_tokens=tokens - 20,
             target_tokens=tokens // 2,
             preserve_recent=2,
+            proactive_precompute=True,
             prompt_cache_ttl_seconds=300.0,
             cache_margin_seconds=60.0,
         )
         compactor = ContextCompactor(config=cfg, strategy=CompactionStrategy.SUMMARIZE)
         hard_ceiling = tokens + 200
 
-        # Active fresh cache (250s left > 60s margin) + headroom below hard_ceiling -> defer!
         compactor.note_cache_activity(now=1000.0)
         assert compactor.is_prompt_cache_fresh(now=1050.0) is True
         assert compactor.needs_compaction(messages, hard_ceiling=hard_ceiling, now=1050.0) is False
 
-        # Cache nears expiry (40s left <= 60s margin) -> compact now!
         assert compactor.is_prompt_cache_fresh(now=1260.0) is False
         assert compactor.needs_compaction(messages, hard_ceiling=hard_ceiling, now=1260.0) is True
 
-        # Even with fresh cache, hitting hard_ceiling forces compaction
         assert compactor.needs_compaction(messages, hard_ceiling=tokens, now=1050.0) is True
 
     def test_expiring_cache_triggers_proactive_zero_stall_swap_in_lead_zone(self):
         messages = _make_messages(6, body_repeat=20)
         tokens = ContextCompactor().count_total_tokens(messages)
-        max_tokens = int(tokens / 0.94)  # inside 10% lead zone, below ceiling
+        max_tokens = int(tokens / 0.94)
         compactor = ContextCompactor(
             config=CompactionConfig(
                 max_tokens=max_tokens,
                 target_tokens=int(max_tokens * 0.6),
                 preserve_recent=2,
+                proactive_precompute=True,
                 precompute_lead_pct=0.10,
                 prompt_cache_ttl_seconds=300.0,
                 cache_margin_seconds=60.0,
@@ -412,16 +693,13 @@ class TestCacheAwareCompaction:
         assert compactor.wait_for_precompute(timeout=2.0)
 
         compactor.note_cache_activity(now=1000.0)
-        # Fresh cache (200s remaining): do not compact early
         assert compactor.needs_compaction(messages, now=1100.0) is False
-        # Expiring cache (30s remaining <= 60s margin) with ready summary: compact proactively!
         assert compactor.needs_compaction(messages, now=1270.0) is True
 
         compacted, result = compactor.compact(messages, proactive=True)
         assert result.used_precomputed is True
         assert result.was_compacted is True
         assert len(compacted) < len(messages)
-        # Rewriting prefix clears stale cache activity
         assert compactor.remaining_cache_lifetime() is None
 
 
@@ -431,63 +709,75 @@ class TestCacheAwareCompaction:
 
 
 class TestRunLoopIntegration:
-    def test_in_loop_defers_prefix_rewrite_while_cache_fresh_and_precomputes(self, monkeypatch):
-        """LLM._manage_context_in_loop precomputes in lead zone without busting a fresh cache."""
-        llm = _make_llm()
-        llm.model = "gpt-4"
+    def test_default_in_loop_keeps_existing_thresholds_even_with_cached_tokens(self, monkeypatch):
+        """Without opt-in, a fresh prompt cache must NOT postpone Tier 1 tool-result clearing."""
+        llm = _make_llm(cache_aware=False)
+        llm.last_token_metrics = None
+        llm.session_token_metrics = None
+        llm._current_agent_name_var = SimpleNamespace(get=lambda: "agent")
+        llm._current_agent_id_var = SimpleNamespace(get=lambda: "id")
         monkeypatch.setattr(llm, "_resolve_context_window", lambda: 2000)
-
-        # Simulate a fresh prompt cache from the previous provider response
-        llm._last_prompt_cache_at = time.monotonic()
 
         probe = ContextCompactor(config=CompactionConfig(max_tokens=1600, model="gpt-4"))
         messages = [{"role": "system", "content": "sys"}]
         i = 0
-        # Build dialogue messages into [1620, 1760]: above soft compact_at (1600)
-        # and lead_at (1440), but still below hard_compact_at (1800).
-        while probe.count_total_tokens(messages) < 1620:
-            messages.append({
-                "role": "user",
-                "content": f"Step {i}: analyze module_{i}.py " + ("context " * 22),
-            })
+        while probe.count_total_tokens(messages) < 1050:
             messages.append({
                 "role": "assistant",
-                "content": f"Completed module_{i}.py " + ("details " * 22),
+                "content": "",
+                "tool_calls": [{"id": f"c{i}", "function": {"name": "f", "arguments": "{}"}}],
+            })
+            messages.append({
+                "role": "tool",
+                "tool_call_id": f"c{i}",
+                "content": f"tool output {i} " + ("payload " * 20),
             })
             i += 1
-        assert 1600 <= probe.count_total_tokens(messages) < 1800
+        assert 1000 <= probe.count_total_tokens(messages) < 1600
 
-        snapshot = [dict(m) for m in messages]
-        out = llm._manage_context_in_loop(messages)
-
-        # Fresh prompt cache was NOT invalidated
-        assert out == snapshot
-        # Background precompute was launched and completes cleanly
-        compactor = llm._loop_compactor
-        assert compactor is not None
-        assert compactor.wait_for_precompute(timeout=2.0)
-        assert compactor.has_ready_precomputed(messages)
-
-        # Now expire the cache -> next pre-request check swaps in the precomputed summary!
-        compactor.note_cache_activity(now=time.monotonic() - 280.0)
-        compacted = llm._manage_context_in_loop(messages)
-        assert len(compacted) < len(messages)
-        assert any(
-            m.get("role") == "system" and "[Previous conversation summary]" in str(m.get("content", ""))
-            for m in compacted
+        # Provider reports a prompt-cache hit
+        llm._collect_token_metrics(
+            {
+                "usage": {
+                    "prompt_tokens": 1100,
+                    "completion_tokens": 20,
+                    "prompt_tokens_details": {"cached_tokens": 900},
+                }
+            },
+            "openai/gpt-4",
         )
+        assert llm._loop_cache_activity == {}
 
-    def test_in_loop_defers_tier1_clear_while_prompt_cache_is_fresh(self, monkeypatch):
-        """Below compact_at, a fresh prompt cache suppresses Tier 1 tool-result clearing."""
-        llm = _make_llm()
-        llm.model = "gpt-4"
+        # Default behavior clears tool results immediately at clear_at (50%) without deferral
+        snapshot = [dict(m) for m in messages]
+        cleared = llm._manage_context_in_loop(messages)
+        assert cleared != snapshot
+
+    def test_opt_in_in_loop_defers_tier1_clear_while_prompt_cache_is_fresh(self, monkeypatch):
+        """With cache_aware_compaction=True, a fresh prompt cache defers Tier 1 clearing until expiry."""
+        llm = _make_llm(cache_aware=True)
+        llm.last_token_metrics = None
+        llm.session_token_metrics = None
+        llm._current_agent_name_var = SimpleNamespace(get=lambda: "agent")
+        llm._current_agent_id_var = SimpleNamespace(get=lambda: "id")
         monkeypatch.setattr(llm, "_resolve_context_window", lambda: 2000)
-        llm._last_prompt_cache_at = time.monotonic()
 
         probe = ContextCompactor(config=CompactionConfig(max_tokens=1600, model="gpt-4"))
-        messages = [{"role": "system", "content": "sys"}]
+        messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "task"}]
+        # First pass below clear_at binds conversation key so _collect_token_metrics tracks it
+        assert llm._manage_context_in_loop(messages) == messages
+        llm._collect_token_metrics(
+            {
+                "usage": {
+                    "prompt_tokens": 500,
+                    "completion_tokens": 20,
+                    "prompt_tokens_details": {"cached_tokens": 400},
+                }
+            },
+            "openai/gpt-4",
+        )
+
         i = 0
-        # Build tool messages into [1050, 1400]: above clear_at (1000) but below compact_at (1600)
         while probe.count_total_tokens(messages) < 1050:
             messages.append({
                 "role": "assistant",
@@ -506,34 +796,94 @@ class TestRunLoopIntegration:
         assert llm._manage_context_in_loop(messages) == snapshot
 
         # Once the cache nears expiry, Tier 1 clearing runs normally
-        llm._loop_compactor.note_cache_activity(now=time.monotonic() - 280.0)
+        conv_key = llm._loop_conversation_key(messages)
+        llm._loop_cache_activity[(conv_key, llm.model)] = time.monotonic() - 280.0
         cleared = llm._manage_context_in_loop(messages)
         assert cleared != snapshot
 
-    def test_collect_token_metrics_records_prompt_cache_activity(self):
-        llm = _make_llm()
+    def test_opt_in_in_loop_enforces_reserved_output_limit_before_early_returns(self, monkeypatch):
+        """CodeRabbit llm.py:4488 fix: apply reserved output limit before clear_at/hysteresis/cache returns."""
+        # Case 1: budget=2000, compact_at=1600, max_tokens=450 -> reserved_limit=1550.
+        # At tokens in [1555, 1595] (below compact_at, inside hysteresis band, AND fresh cache),
+        # compaction MUST still run so input + max_tokens <= budget.
+        llm = _make_llm(cache_aware=True)
+        llm.max_tokens = 450
+        monkeypatch.setattr(llm, "_resolve_context_window", lambda: 2000)
+
+        probe = ContextCompactor(config=CompactionConfig(max_tokens=1600, model="gpt-4"))
+        messages = [{"role": "system", "content": "sys"}]
+        i = 0
+        while probe.count_total_tokens(messages) < 1555:
+            messages.append({"role": "user", "content": f"Turn {i}: " + ("ctx " * 12)})
+            messages.append({"role": "assistant", "content": f"Reply {i}: " + ("det " * 12)})
+            i += 1
+        tokens = probe.count_total_tokens(messages)
+        assert 1550 <= tokens < 1600
+
+        conv_key = llm._loop_conversation_key(messages)
+        llm._loop_cache_activity[(conv_key, llm.model)] = time.monotonic()
+        llm._loop_managed_tokens[conv_key] = tokens - 20  # would otherwise trigger hysteresis
+
+        compacted = llm._manage_context_in_loop(messages)
+        assert len(compacted) < len(messages)
+        assert probe.count_total_tokens(compacted) < 1550
+
+        # Case 2: budget=2000, clear_at=1000, max_tokens=1200 -> reserved_limit=800 (< clear_at!).
+        # At tokens in [820, 950] (below clear_at=1000), reserved_limit must still trigger compaction.
+        llm2 = _make_llm(cache_aware=True)
+        llm2.max_tokens = 1200
+        monkeypatch.setattr(llm2, "_resolve_context_window", lambda: 2000)
+
+        msgs2 = [{"role": "system", "content": "sys"}]
+        j = 0
+        while probe.count_total_tokens(msgs2) < 820:
+            msgs2.append({"role": "user", "content": f"Turn {j}: " + ("ctx " * 12)})
+            msgs2.append({"role": "assistant", "content": f"Reply {j}: " + ("det " * 12)})
+            j += 1
+        assert 800 <= probe.count_total_tokens(msgs2) < 1000
+
+        compacted2 = llm2._manage_context_in_loop(msgs2)
+        assert len(compacted2) < len(msgs2)
+        assert probe.count_total_tokens(compacted2) < 800
+
+    def test_in_loop_compaction_rebinds_conversation_key_after_rewrite(self, monkeypatch):
+        """After compaction rewrites messages[:2], _active_loop_conv_key_var points at the new key."""
+        llm = _make_llm(cache_aware=True)
         llm.last_token_metrics = None
         llm.session_token_metrics = None
         llm._current_agent_name_var = SimpleNamespace(get=lambda: "agent")
         llm._current_agent_id_var = SimpleNamespace(get=lambda: "id")
-        llm._loop_compactor = ContextCompactor()
+        monkeypatch.setattr(llm, "_resolve_context_window", lambda: 2000)
 
-        response = {
-            "usage": {
-                "prompt_tokens": 1000,
-                "completion_tokens": 50,
-                "prompt_tokens_details": {"cached_tokens": 800},
-            }
-        }
-        metrics = llm._collect_token_metrics(response, "openai/gpt-4o")
-        assert metrics is not None
-        assert metrics.cached_tokens == 800
-        assert llm._last_prompt_cache_at is not None
-        assert llm._loop_compactor.is_prompt_cache_fresh() is True
+        probe = ContextCompactor(config=CompactionConfig(max_tokens=1600, model="gpt-4"))
+        messages = [{"role": "system", "content": "sys"}]
+        i = 0
+        while probe.count_total_tokens(messages) < 1650:
+            messages.append({"role": "user", "content": f"Turn {i}: " + ("ctx " * 25)})
+            messages.append({"role": "assistant", "content": f"Reply {i}: " + ("det " * 25)})
+            i += 1
+
+        old_key = llm._loop_conversation_key(messages)
+        compacted = llm._manage_context_in_loop(messages)
+        new_key = llm._loop_conversation_key(compacted)
+        assert new_key != old_key
+        assert llm._active_loop_conv_key_var.get() == new_key
+
+        llm._collect_token_metrics(
+            {
+                "usage": {
+                    "prompt_tokens": 600,
+                    "completion_tokens": 10,
+                    "cache_read_input_tokens": 500,
+                }
+            },
+            "anthropic/claude",
+        )
+        assert (new_key, llm.model) in llm._loop_cache_activity
 
     @pytest.mark.asyncio
     async def test_agent_apply_context_compaction_async_precomputes_and_preserves_hooks(self):
-        """Agent turn loop precomputes in lead zone, fires hooks only at swap, zero extra LLM call."""
+        """Agent turn loop precomputes in lead zone when opted in, fires hooks only at swap, 0 extra LLM calls."""
         from praisonaiagents.agent.chat_mixin import ChatMixin
         from praisonaiagents.hooks import HookEvent
 
@@ -556,11 +906,12 @@ class TestRunLoopIntegration:
 
         owner = SimpleNamespace(
             name="coder",
-            llm="gpt-4o",
+            llm="gpt-4",
             chat_history=[],
-            execution=SimpleNamespace(
+            execution=ExecutionConfig(
                 context_compaction=True,
                 compaction_strategy=CompactionStrategy.LLM_SUMMARIZE,
+                proactive_compaction=True,
             ),
             interrupt_controller=InterruptController(),
             _hook_runner=FakeHookRunner(),
@@ -571,8 +922,12 @@ class TestRunLoopIntegration:
             _after_compaction_hook_payload=lambda res: res,
             _arun_pre_compaction_memory_flush=AsyncMock(return_value=None),
         )
-        # Bind the ChatMixin helpers onto our lightweight owner
-        owner._get_or_create_compactor = ChatMixin._get_or_create_compactor.__get__(owner)
+        owner._proactive_compaction_config = (
+            ChatMixin._proactive_compaction_config.__get__(owner)
+        )
+        owner._get_or_create_compactor = (
+            ChatMixin._get_or_create_compactor.__get__(owner)
+        )
         owner._active_compaction_cancel_token = (
             ChatMixin._active_compaction_cancel_token.__get__(owner)
         )
@@ -595,7 +950,7 @@ class TestRunLoopIntegration:
             owner, messages_over, HookEvent
         )
         assert did_compact is True
-        assert calls == 1  # Zero stall: precomputed summary reused!
+        assert calls == 1
         assert [ev for ev, _ in events] == [
             HookEvent.BEFORE_COMPACTION,
             HookEvent.AFTER_COMPACTION,
@@ -613,8 +968,7 @@ class TestRunLoopIntegration:
 class TestReviewAndCIRegressions:
     def test_deepcopy_compactor_and_llm_after_in_loop_management(self, monkeypatch):
         """Copying a compactor or an LLM that has initialized _loop_compactor must not fail on Lock."""
-        llm = _make_llm()
-        llm.model = "gpt-4"
+        llm = _make_llm(cache_aware=True)
         monkeypatch.setattr(llm, "_resolve_context_window", lambda: 2000)
         llm._manage_context_in_loop([{"role": "user", "content": "short"}])
         assert llm._loop_compactor is not None
@@ -625,29 +979,34 @@ class TestReviewAndCIRegressions:
 
         copied_llm = copy.deepcopy(llm)
         assert copied_llm._loop_compactor is None
+        assert copied_llm._loop_cache_activity == {}
 
     def test_agent_deepcopy_fork_and_clear_history_isolate_compactors(self):
         """Deepcopy, _fork_history, and clear_history must never share or leak cached compactors."""
         from praisonaiagents import Agent
 
-        agent = Agent(name="worker", instructions="Be concise", llm="gpt-4", output="silent")
-        compactor = agent._get_or_create_compactor(
-            max_tokens=1000, strategy=CompactionStrategy.LLM_SUMMARIZE, slot="_explicit_compactor"
+        agent = Agent(
+            name="worker",
+            instructions="Be concise",
+            llm="gpt-4",
+            output="silent",
+            execution=ExecutionConfig(proactive_compaction=True),
         )
-        compactor._previous_summary = "private summary from conversation A"
-        compactor._previous_summary_global_idx = 3
+        compactor = agent._get_or_create_compactor(
+            max_tokens=1000,
+            strategy=CompactionStrategy.LLM_SUMMARIZE,
+            slot="_explicit_compactor",
+        )
+        assert compactor.config.enable_iterative_summary is False
 
-        # deepcopy must succeed and drop cached compactors
         cloned = copy.deepcopy(agent)
         assert getattr(cloned, "_explicit_compactor", None) is None
         assert getattr(agent, "_explicit_compactor", None) is compactor
 
-        # _fork_history must not share cached compactors with branches
         fork = agent._fork_history()
         assert getattr(fork, "_explicit_compactor", None) is None
         assert getattr(agent, "_explicit_compactor", None) is compactor
 
-        # clear_history must reset cached compactors so the next conversation starts clean
         agent.clear_history()
         assert getattr(agent, "_explicit_compactor", None) is None
 
@@ -663,7 +1022,9 @@ class TestReviewAndCIRegressions:
         messages = _make_messages(6, body_repeat=20)
         max_tokens = int(ContextCompactor().count_total_tokens(messages) / 0.95)
         compactor = ContextCompactor(
-            config=CompactionConfig(max_tokens=max_tokens, preserve_recent=2),
+            config=CompactionConfig(
+                max_tokens=max_tokens, preserve_recent=2, proactive_precompute=True
+            ),
             strategy=CompactionStrategy.LLM_SUMMARIZE,
             llm_summarize_fn=summarizer,
         )
@@ -690,7 +1051,9 @@ class TestReviewAndCIRegressions:
         messages[2]["reasoning_content"] = "initial reasoning"
         max_tokens = int(ContextCompactor().count_total_tokens(messages) / 0.95)
         compactor = ContextCompactor(
-            config=CompactionConfig(max_tokens=max_tokens, preserve_recent=2),
+            config=CompactionConfig(
+                max_tokens=max_tokens, preserve_recent=2, proactive_precompute=True
+            ),
             strategy=CompactionStrategy.SUMMARIZE,
         )
         assert compactor.precompute(messages) is True
@@ -709,7 +1072,9 @@ class TestReviewAndCIRegressions:
         tokens = ContextCompactor().count_total_tokens(messages)
         max_tokens = int(tokens / 0.94)
         compactor = ContextCompactor(
-            config=CompactionConfig(max_tokens=max_tokens, preserve_recent=2),
+            config=CompactionConfig(
+                max_tokens=max_tokens, preserve_recent=2, proactive_precompute=True
+            ),
             strategy=CompactionStrategy.LLM_SUMMARIZE,
             llm_summarize_fn=bloated_summarizer,
         )
@@ -733,7 +1098,10 @@ class TestReviewAndCIRegressions:
         max_tokens = int(ContextCompactor().count_total_tokens(messages) / 0.95)
         compactor = ContextCompactor(
             config=CompactionConfig(
-                max_tokens=max_tokens, preserve_recent=2, max_precompute_failures=2
+                max_tokens=max_tokens,
+                preserve_recent=2,
+                proactive_precompute=True,
+                max_precompute_failures=2,
             ),
             strategy=CompactionStrategy.LLM_SUMMARIZE,
             llm_summarize_fn=flaky_summarizer,
@@ -743,7 +1111,6 @@ class TestReviewAndCIRegressions:
             assert await compactor.wait_for_precompute_async(timeout=2.0)
         assert compactor.should_precompute(messages) is False
 
-        # Foreground compaction recovers -> failure cap is released
         should_fail = False
         messages_over = list(messages) + [{"role": "user", "content": "Overflow " + ("word " * 40)}]
         _, result = await compactor.compact_async(messages_over)
@@ -769,29 +1136,9 @@ class TestReviewAndCIRegressions:
         assert result.tool_results_pruned > 0
         assert compactor.remaining_cache_lifetime(now=1001.0) is None
 
-    def test_in_loop_cache_deferral_respects_max_tokens_output_cap(self, monkeypatch):
-        """When max_tokens leaves no room above compact_at, fresh cache must not defer compaction."""
-        llm = _make_llm()
-        llm.model = "gpt-4"
-        llm.max_tokens = 450  # 2000 - 450 = 1550 < compact_at (1600)
-        monkeypatch.setattr(llm, "_resolve_context_window", lambda: 2000)
-        llm._last_prompt_cache_at = time.monotonic()
-
-        probe = ContextCompactor(config=CompactionConfig(max_tokens=1600, model="gpt-4"))
-        messages = [{"role": "system", "content": "sys"}]
-        i = 0
-        while probe.count_total_tokens(messages) < 1620:
-            messages.append({"role": "user", "content": f"Turn {i}: " + ("context " * 25)})
-            messages.append({"role": "assistant", "content": f"Reply {i}: " + ("details " * 25)})
-            i += 1
-
-        compacted = llm._manage_context_in_loop(messages)
-        assert len(compacted) < len(messages)
-
     def test_shared_llm_scopes_cache_activity_per_conversation(self, monkeypatch):
         """Cache activity recorded for conversation A must not defer clearing for conversation B."""
-        llm = _make_llm()
-        llm.model = "gpt-4"
+        llm = _make_llm(cache_aware=True)
         llm.last_token_metrics = None
         llm.session_token_metrics = None
         llm._current_agent_name_var = SimpleNamespace(get=lambda: "agent")
@@ -825,9 +1172,9 @@ class TestReviewAndCIRegressions:
         assert cleared_b != snapshot_b
 
     @pytest.mark.asyncio
-    async def test_wait_for_precompute_async_settles_cancelled_task_and_thread(self):
-        """wait_for_precompute_async waits for cancelled task finally-cleanup and handles thread workers."""
-        started = asyncio.Event()
+    async def test_wait_for_precompute_async_settles_cancelled_worker(self):
+        """wait_for_precompute_async waits for cancelled worker thread finally-cleanup to complete."""
+        started = threading.Event()
         cleaned_up = False
 
         async def slow_summarizer(prompt: str) -> str:
@@ -843,12 +1190,14 @@ class TestReviewAndCIRegressions:
         messages = _make_messages(6, body_repeat=20)
         max_tokens = int(ContextCompactor().count_total_tokens(messages) / 0.95)
         compactor = ContextCompactor(
-            config=CompactionConfig(max_tokens=max_tokens, preserve_recent=2),
+            config=CompactionConfig(
+                max_tokens=max_tokens, preserve_recent=2, proactive_precompute=True
+            ),
             strategy=CompactionStrategy.LLM_SUMMARIZE,
             llm_summarize_fn=slow_summarizer,
         )
         assert compactor.precompute(messages) is True
-        await asyncio.wait_for(started.wait(), timeout=2.0)
+        assert await asyncio.to_thread(started.wait, 2.0)
 
         assert compactor.cancel_precompute() is True
         assert await compactor.wait_for_precompute_async(timeout=2.0) is True

@@ -32,7 +32,7 @@ Usage:
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import math
 from typing import Dict, List, Any, Optional, Callable, Tuple, Union, FrozenSet, TYPE_CHECKING
 from enum import Enum
@@ -50,6 +50,7 @@ DEFAULT_TOOL_OUTPUT_LIMIT = 16000
 # TYPE_CHECKING import to avoid circular dependency
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
+    from ..compaction.config import CompactionConfig
     from ..compaction.strategy import CompactionStrategy
     from ..context.artifact_store import FileSystemArtifactStore
 
@@ -991,6 +992,11 @@ class ExecutionConfig:
     # Defaults to TRUNCATE for backward compatibility.
     compaction_strategy: Optional["CompactionStrategy"] = None
 
+    # Proactive, cache-aware background compaction (Issue #9104).
+    # Opt-in (False by default) to preserve existing compaction thresholds and
+    # avoid background summarization calls unless explicitly requested.
+    proactive_compaction: Union[bool, "CompactionConfig"] = False
+
     # Token budget guard — hard dollar limit per agent run.
     # None = disabled (zero overhead). Float = max USD spend.
     max_budget: Optional[float] = None
@@ -1047,6 +1053,11 @@ class ExecutionConfig:
         if isinstance(self.pre_compaction_memory_flush, dict):
             self.pre_compaction_memory_flush = PreCompactionMemoryFlushConfig(
                 **self.pre_compaction_memory_flush
+            )
+        if isinstance(self.proactive_compaction, dict):
+            from ..compaction.config import CompactionConfig
+            self.proactive_compaction = CompactionConfig(
+                **self.proactive_compaction
             )
         
         # Emit deprecation warning once per process for default behavior change.
@@ -1141,6 +1152,12 @@ class ExecutionConfig:
             ),
             "max_context_tokens": self.max_context_tokens,
             "compaction_strategy": self.compaction_strategy.value if self.compaction_strategy and hasattr(self.compaction_strategy, 'value') else (str(self.compaction_strategy) if self.compaction_strategy else None),
+            "proactive_compaction": (
+                asdict(self.proactive_compaction)
+                if not isinstance(self.proactive_compaction, bool)
+                and hasattr(self.proactive_compaction, "proactive_precompute")
+                else self.proactive_compaction
+            ),
             "max_budget": self.max_budget,
             "parallel_tool_calls": self.parallel_tool_calls,
             "output_continuation": self.output_continuation,
@@ -1187,6 +1204,7 @@ class ExecutionConfig:
             ),
             max_context_tokens=data.get("max_context_tokens", None),
             compaction_strategy=compaction_strategy,
+            proactive_compaction=data.get("proactive_compaction", False),
             max_budget=data.get("max_budget", None),
             parallel_tool_calls=data.get("parallel_tool_calls", None),
             output_continuation=data.get("output_continuation", True),

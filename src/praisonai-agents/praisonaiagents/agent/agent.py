@@ -755,6 +755,8 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
                 failover_manager = getattr(self, "_failover_manager", None)
                 if failover_manager is not None:
                     params["failover_manager"] = failover_manager
+                if getattr(getattr(self, "execution", None), "proactive_compaction", False):
+                    params.setdefault("cache_aware_compaction", True)
                 self._llm_instance = LLM(**params)
             except ImportError as e:
                 raise ImportError(

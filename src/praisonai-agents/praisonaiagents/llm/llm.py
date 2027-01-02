@@ -1314,12 +1314,17 @@ Respond with ONLY a valid JSON tool call in this format:
         # In-loop context management (clear-then-compact between tool iterations).
         # Enabled by default but a true no-op below threshold (cheap token count only).
         self._in_loop_compaction = extra_settings.get('in_loop_compaction', True)
+        self._cache_aware_compaction = bool(extra_settings.get('cache_aware_compaction', False))
         self._clear_threshold_pct = extra_settings.get('clear_threshold_pct', 0.5)
         self._compact_threshold_pct = extra_settings.get('compact_threshold_pct', 0.8)
         self._keep_recent_tool_results = extra_settings.get('keep_recent_tool_results', 6)
         self._loop_compactor = None  # Lazily created on first in-loop management call
         self._loop_compactor_model = None  # Model the cached compactor was built for
         self._loop_managed_tokens = {}  # Per-conversation token count after the last in-loop clear/compact pass
+        self._loop_cache_activity = {}  # Per-(conversation, model) prompt-cache timestamp when cache-aware
+        self._active_loop_conv_key_var: contextvars.ContextVar[Optional[int]] = (
+            contextvars.ContextVar("praison_llm_loop_conv_key", default=None)
+        )
         
         # Tool calling reliability settings (for weak models like Ollama)
         # These are auto-configured for Ollama providers if not explicitly set
@@ -4410,26 +4415,15 @@ Respond with ONLY a valid JSON tool call in this format:
         """Identify a conversation by its first two messages (system + task)."""
         return hash(repr([(m.get("role"), m.get("content")) for m in messages[:2] if isinstance(m, dict)]))
 
-    def _cancel_loop_precompute(self) -> None:
-        """Cancel any in-flight in-loop compaction precompute cleanly."""
-        compactor = getattr(self, "_loop_compactor", None)
-        if compactor is not None:
-            compactor.cancel_precompute()
-
-    def _manage_context_in_loop(self, messages: list, cancel_token: Any = None) -> list:
+    def _manage_context_in_loop(self, messages: list) -> list:
         """
         Clear-then-compact between tool iterations. No-op when under threshold.
 
-        Two-tier, in-loop context management with proactive background
-        precomputation and prompt-cache awareness:
-        1. Look-ahead precompute (lead margin below compact threshold): build
-           the summary off the critical path without mutating ``messages``.
-        2. Clear pass (low threshold): replace old re-fetchable ``tool`` results
-           with a short placeholder, keeping assistant ``tool_calls`` intact,
-           deferred while a tracked prompt cache is still fresh.
-        3. Summarise pass (high threshold): swap in a ready precomputed summary
-           with zero stall (or fall back synchronously), deferring past the soft
-           threshold while a fresh prompt cache still has headroom.
+        Two-tier, in-loop context management:
+        1. Clear pass (low threshold): replace old re-fetchable ``tool`` results
+           with a short placeholder, keeping assistant ``tool_calls`` intact.
+        2. Summarise pass (high threshold): summarise dialogue via the existing
+           compaction strategy.
 
         The token count is computed with an accurate tokeniser when available,
         so this is a cheap no-op for short runs and never thrashes a cached
@@ -4450,8 +4444,6 @@ Respond with ONLY a valid JSON tool call in this format:
             # (e.g. auth/model failover) so budgets and the tokenizer model stay
             # aligned with the current provider window.
             if compactor is None or getattr(self, "_loop_compactor_model", None) != self.model:
-                if compactor is not None:
-                    compactor.cancel_precompute()
                 clear_pct = getattr(self, "_clear_threshold_pct", 0.5)
                 compact_pct = getattr(self, "_compact_threshold_pct", 0.8)
                 config = CompactionConfig(
@@ -4467,135 +4459,108 @@ Respond with ONLY a valid JSON tool call in this format:
                     config=config,
                     strategy=CompactionStrategy.SUMMARIZE,
                 )
-                last_cache_at = getattr(self, "_last_prompt_cache_at", None)
-                if last_cache_at is not None:
-                    compactor.note_cache_activity(now=last_cache_at)
                 self._loop_compactor = compactor
                 self._loop_compactor_model = self.model
                 self._loop_managed_tokens = {}
 
             clear_at = int(budget * compactor.config.clear_threshold_pct)
             compact_at = int(budget * compactor.config.compact_threshold_pct)
-            lead_at = compactor.lead_threshold_tokens()
-            raw_hard = min(
-                int(budget * 0.95),
-                int(budget * (compactor.config.compact_threshold_pct + compactor.config.precompute_lead_pct)),
-            )
-            # Keep input + configured output cap within the context window so
-            # cache deferral cannot push Responses/Completions past the ceiling.
-            output_cap = getattr(self, "max_tokens", None)
-            if isinstance(output_cap, int) and output_cap > 0:
-                hard_compact_at = min(raw_hard, max(0, budget - output_cap))
-            else:
-                hard_compact_at = raw_hard
-
-            conv_key = self._loop_conversation_key(messages)
-            conv_var = getattr(self, "_active_loop_conv_key_var", None)
-            if conv_var is None:
-                conv_var = self._active_loop_conv_key_var = contextvars.ContextVar(
-                    "praison_llm_loop_conv_key", default=None
-                )
-            conv_var.set(conv_key)
-
-            cache_map = getattr(self, "_loop_cache_activity", None)
-            if not isinstance(cache_map, dict):
-                cache_map = self._loop_cache_activity = {}
-            cache_scope = (conv_key, self.model)
-            scoped_cache_at = cache_map.get(cache_scope)
-            if scoped_cache_at is not None:
-                compactor.note_cache_activity(now=scoped_cache_at)
-            elif cache_map:
-                # Other conversations on this shared LLM recorded cache activity,
-                # but this conversation has none — do not inherit theirs.
-                compactor.clear_cache_activity()
-
             tokens = compactor.count_total_tokens(messages)
-            cache_fresh = compactor.is_prompt_cache_fresh()
-            remaining_ttl = compactor.remaining_cache_lifetime()
-
-            # Look-ahead: start building the summary off the critical path
-            # without modifying messages (so the live prompt cache stays warm).
-            if tokens >= lead_at:
-                compactor.precompute(messages, cancel_token=cancel_token)
-
             managed = getattr(self, "_loop_managed_tokens", None)
             if not isinstance(managed, dict):
                 managed = self._loop_managed_tokens = {}
-
-            # Cache-aware proactive swap: inside the lead zone, if a tracked
-            # prompt cache is expiring and a precomputed summary is ready, swap
-            # at the cache boundary so the next turn builds a fresh cache.
-            if (
-                lead_at <= tokens < compact_at
-                and remaining_ttl is not None
-                and not cache_fresh
-                and compactor.has_ready_precomputed(messages, proactive=True)
-            ):
-                messages, _ = compactor.compact(messages, proactive=True)
-                cache_map.pop(cache_scope, None)
-                if len(managed) >= 64:
-                    managed.clear()
-                managed[self._loop_conversation_key(messages)] = compactor.count_total_tokens(messages)
-                return messages
-
-            if tokens < clear_at:
-                return messages
-
-            # Hysteresis: every pass rewrites the message prefix and so busts the
-            # provider prompt cache. Below the summarise threshold, avoid
-            # invalidating a fresh prompt cache and wait until the context has
-            # grown by a reserve band since the last pass.
-            last = managed.get(conv_key)
+            conv_key = self._loop_conversation_key(messages)
             reserve = int(budget * self._LOOP_CLEAR_RESERVE_PCT)
-            if tokens < compact_at:
-                if cache_fresh:
+            cache_aware = bool(getattr(self, "_cache_aware_compaction", False))
+
+            if not cache_aware:
+                # Default path: preserve existing thresholds and hysteresis untouched.
+                if tokens < clear_at:
                     return messages
-                if last is not None and last <= tokens < last + reserve:
+                last = managed.get(conv_key)
+                if tokens < compact_at and last is not None and last <= tokens < last + reserve:
                     return messages
-                cleared = compactor.clear_tool_results(
+                messages = compactor.clear_tool_results(
                     messages,
                     keep_recent=compactor.config.keep_recent_tool_results,
                 )
-                if cleared != messages:
-                    compactor.clear_cache_activity()
-                    cache_map.pop(cache_scope, None)
-                messages = cleared
-                if len(managed) >= 64:
+                if compactor.count_total_tokens(messages) >= compact_at:
+                    messages, _ = compactor.compact(messages)
+                if len(managed) >= 64:  # bound memory for long-lived shared LLMs
                     managed.clear()
                 managed[self._loop_conversation_key(messages)] = compactor.count_total_tokens(messages)
                 return messages
 
-            # Above soft compact_at: if a fresh prompt cache is still usable and
-            # we have headroom before hard_compact_at, hold off rewriting the
-            # prefix while the precomputed summary waits ready in memory.
-            if cache_fresh and tokens < hard_compact_at:
+            # Opt-in cache-aware in-loop compaction: bind conversation key for
+            # _collect_token_metrics and respect any reserved output token cap
+            # BEFORE early returns so input + max_tokens cannot exceed budget.
+            conv_var = getattr(self, "_active_loop_conv_key_var", None)
+            if conv_var is not None:
+                conv_var.set(conv_key)
+            cache_activity = getattr(self, "_loop_cache_activity", None)
+            cache_ts = (
+                cache_activity.get((conv_key, self.model))
+                if isinstance(cache_activity, dict)
+                else None
+            )
+            if cache_ts is not None:
+                compactor.note_cache_activity(now=cache_ts)
+            else:
+                compactor.clear_cache_activity()
+
+            output_cap = int(getattr(self, "max_tokens", 0) or 0)
+            hard_ceiling = int(budget * 0.95)
+            if output_cap > 0:
+                reserved_limit = min(hard_ceiling, max(1, budget - output_cap))
+                effective_clear_at = min(clear_at, reserved_limit)
+                effective_compact_at = min(compact_at, reserved_limit)
+                hard_compact_at = reserved_limit
+            else:
+                effective_clear_at = clear_at
+                effective_compact_at = compact_at
+                hard_compact_at = min(hard_ceiling, max(compact_at, int(budget * 0.90)))
+
+            if tokens < effective_clear_at:
+                return messages
+
+            if compactor.is_prompt_cache_fresh() and tokens < hard_compact_at:
+                return messages
+
+            last = managed.get(conv_key)
+            if (
+                tokens < effective_compact_at
+                and last is not None
+                and last <= tokens < last + reserve
+            ):
                 return messages
 
             # Tier 1: clear re-fetchable tool results
-            cleared = compactor.clear_tool_results(
+            messages = compactor.clear_tool_results(
                 messages,
                 keep_recent=compactor.config.keep_recent_tool_results,
             )
 
-            # Tier 2: summarise dialogue when still above the high threshold.
-            # Prefer swapping a ready precomputed summary directly on the
-            # pre-cleared transcript so Tier 1 prefix rewrites do not cause a
-            # spurious boundary mismatch.
-            if compactor.count_total_tokens(cleared) >= compact_at:
-                if compactor.has_ready_precomputed(messages):
-                    messages, _ = compactor.compact(messages)
-                else:
-                    messages, _ = compactor.compact(cleared)
-                cache_map.pop(cache_scope, None)
-            else:
-                if cleared != messages:
-                    compactor.clear_cache_activity()
-                    cache_map.pop(cache_scope, None)
-                messages = cleared
+            # Tier 2: summarise dialogue when still above the effective ceiling
+            if compactor.count_total_tokens(messages) >= effective_compact_at:
+                compact_cap = max(1, effective_compact_at - 1) if output_cap > 0 else effective_compact_at
+                if compactor.max_tokens != compact_cap:
+                    compactor.max_tokens = compact_cap
+                    compactor.config.max_tokens = compact_cap
+                    compactor.target_tokens = min(
+                        int(budget * 0.6), max(1, int(compact_cap * 0.75))
+                    )
+                    compactor.config.target_tokens = compactor.target_tokens
+                messages, _ = compactor.compact(messages)
 
+            if isinstance(cache_activity, dict):
+                cache_activity.pop((conv_key, self.model), None)
+            compactor.clear_cache_activity()
             if len(managed) >= 64:  # bound memory for long-lived shared LLMs
                 managed.clear()
-            managed[self._loop_conversation_key(messages)] = compactor.count_total_tokens(messages)
+            new_conv_key = self._loop_conversation_key(messages)
+            if conv_var is not None:
+                conv_var.set(new_conv_key)
+            managed[new_conv_key] = compactor.count_total_tokens(messages)
             return messages
         except Exception as e:
             logger.debug(f"In-loop context management skipped: {e}")
@@ -4804,7 +4769,6 @@ Respond with ONLY a valid JSON tool call in this format:
                 # G2: Check for cancellation at the top of each tool iteration so a
                 # /stop request promptly halts a mid-flight run on every provider.
                 if _is_cancelled():
-                    self._cancel_loop_precompute()
                     reason = _cancel_reason()
                     logger.debug(f"LLM tool loop cancelled: {reason}")
                     return _prepare_return_value(f"Task interrupted: {reason}")
@@ -4813,7 +4777,7 @@ Respond with ONLY a valid JSON tool call in this format:
                 _inject_steering(messages)
                 # In-loop context management: clear re-fetchable tool results at a
                 # low threshold, summarise at a higher one. No-op below threshold.
-                messages = self._manage_context_in_loop(messages, cancel_token=cancel_token)
+                messages = self._manage_context_in_loop(messages)
                 try:
                     # Get response from LiteLLM
                     current_time = time.time()
@@ -6891,7 +6855,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # model request for a turn the caller has already
                         # stopped (Issue #5073).
                         if _stream_is_cancelled():
-                            self._cancel_loop_precompute()
                             reason = _stream_cancel_reason()
                             logger.debug(
                                 "Streaming LLM cancelled before follow-up: %s",
@@ -6904,7 +6867,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         # the stream loop bounds its context like the sync and
                         # async loops do (each tool turn appends an assistant
                         # message plus one tool reply per call).
-                        messages = self._manage_context_in_loop(messages, cancel_token=cancel_token)
+                        messages = self._manage_context_in_loop(messages)
 
                         # Continue conversation after tool execution. The model
                         # may answer the follow-up with *another* tool call (any
@@ -6928,7 +6891,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             while True:
                                 follow_up_iterations += 1
                                 if _stream_is_cancelled():
-                                    self._cancel_loop_precompute()
                                     yield f"Task interrupted: {_stream_cancel_reason()}"
                                     return
                                 if _inject_steering(messages):
@@ -7176,7 +7138,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                                     messages.extend(_follow_deferred_media)
                                 _stage_tool_turns(tool_turns, messages, round_start, skipped_ids)
 
-                                messages = self._manage_context_in_loop(messages, cancel_token=cancel_token)
+                                messages = self._manage_context_in_loop(messages)
                         except (BudgetExceededError, _AgentRequestCancelled):
                             raise
                         except Exception as e:
@@ -7267,14 +7229,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                         fallback_iterations += 1
                         if fallback_iterations > 1:
                             if _stream_is_cancelled():
-                                self._cancel_loop_precompute()
                                 yield f"Task interrupted: {_stream_cancel_reason()}"
                                 return
                             if _inject_steering(messages):
                                 last_tool_call_fingerprint = last_prose = None  # the user asked for more
                             self._last_stop_reason = "completed"  # not that of a turn a tool ran meanwhile
                             self._notify_llm_start(agent_name)
-                        messages = self._manage_context_in_loop(messages, cancel_token=cancel_token)
+                        messages = self._manage_context_in_loop(messages)
                         # Chaining references are scoped to one assistant turn;
                         # do not let a later turn reuse an earlier result.
                         ollama_tool_result_mapping = {}
@@ -7761,7 +7722,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 # G2: Check for cancellation at the top of each tool iteration so a
                 # /stop request promptly halts a mid-flight run on every provider.
                 if _is_cancelled():
-                    self._cancel_loop_precompute()
                     reason = _cancel_reason()
                     logger.debug(f"Async LLM tool loop cancelled: {reason}")
                     return _prepare_return_value(f"Task interrupted: {reason}")
@@ -7770,7 +7730,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 _inject_steering(messages)
                 # In-loop context management: clear re-fetchable tool results at a
                 # low threshold, summarise at a higher one. No-op below threshold.
-                messages = self._manage_context_in_loop(messages, cancel_token=cancel_token)
+                messages = self._manage_context_in_loop(messages)
                 self._notify_llm_start(agent_name)
                 response_text = ""
                 reasoning_content = None
@@ -8668,13 +8628,15 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 return usage_detail(usage, detail_names, name)
 
             # Extract token counts
+            cached_read = _usage_value("cached_tokens", "cache_read_input_tokens") or _detail_value(
+                ("prompt_tokens_details", "input_tokens_details"),
+                "cached_tokens",
+            )
+            cache_created = _usage_value("cache_creation_input_tokens")
             metrics = TokenMetrics(
                 input_tokens=_usage_value("prompt_tokens", "input_tokens"),
                 output_tokens=_usage_value("completion_tokens", "output_tokens"),
-                cached_tokens=_usage_value("cached_tokens", "cache_read_input_tokens") or _detail_value(
-                    ("prompt_tokens_details", "input_tokens_details"),
-                    "cached_tokens",
-                ),
+                cached_tokens=cached_read,
                 reasoning_tokens=_usage_value("reasoning_tokens") or _detail_value(
                     ("completion_tokens_details", "output_tokens_details"),
                     "reasoning_tokens",
@@ -8688,25 +8650,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     "audio_tokens",
                 ),
             )
+            if getattr(self, "_cache_aware_compaction", False) and (
+                cached_read > 0 or cache_created > 0
+            ):
+                conv_var = getattr(self, "_active_loop_conv_key_var", None)
+                conv_key = conv_var.get() if conv_var is not None else None
+                if conv_key is not None:
+                    activity = getattr(self, "_loop_cache_activity", None)
+                    if not isinstance(activity, dict):
+                        activity = self._loop_cache_activity = {}
+                    if len(activity) >= 64:
+                        activity.clear()
+                    activity[(conv_key, self.model)] = time.monotonic()
             
             # Store metrics
             self.last_token_metrics = metrics
-            if metrics.cached_tokens > 0 or _usage_value("cache_creation_input_tokens") > 0:
-                _cache_now = time.monotonic()
-                _conv_var = getattr(self, "_active_loop_conv_key_var", None)
-                _conv_key = _conv_var.get() if _conv_var is not None else None
-                if _conv_key is not None:
-                    _cache_map = getattr(self, "_loop_cache_activity", None)
-                    if not isinstance(_cache_map, dict):
-                        _cache_map = self._loop_cache_activity = {}
-                    if len(_cache_map) >= 64:
-                        _cache_map.clear()
-                    _cache_map[(_conv_key, self.model)] = _cache_now
-                else:
-                    self._last_prompt_cache_at = _cache_now
-                    _loop_compactor = getattr(self, "_loop_compactor", None)
-                    if _loop_compactor is not None:
-                        _loop_compactor.note_cache_activity(now=_cache_now)
             
             # Update session metrics
             if not self.session_token_metrics:
@@ -9025,7 +8983,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     "praison_llm_loop_conv_key", default=None
                 )
                 continue
-            if key in ("_loop_compactor", "_loop_compactor_model", "_last_prompt_cache_at"):
+            if key in ("_loop_compactor", "_loop_compactor_model"):
                 clone.__dict__[key] = None
                 continue
             if key in ("_loop_managed_tokens", "_loop_cache_activity"):
@@ -9257,7 +9215,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             'execute_tool_fn', 'stream_callback', 'emit_events', 'deferred_history_sink',  # Callbacks
             'console',  # Rich console
             'max_tool_calls_per_turn', 'parallel_tool_calls',  # Tool execution settings
-            'in_loop_compaction', 'clear_threshold_pct', 'compact_threshold_pct',  # In-loop context management
+            'in_loop_compaction', 'cache_aware_compaction', 'clear_threshold_pct', 'compact_threshold_pct',  # In-loop context management
             'keep_recent_tool_results',  # In-loop context management
             'reasoning_effort', 'thinking_budget',  # Reasoning-effort (translated below, Issue #4452)
         ]
