@@ -454,14 +454,22 @@ impl AgentBuilder {
     /// that have no implementation.
     pub fn build(mut self) -> Result<Agent> {
         self.validate()?;
-        let name = self.name.unwrap_or_else(|| "agent".to_string());
-        let mut instructions = self
-            .instructions
-            .unwrap_or_else(|| "You are a helpful AI assistant.".to_string());
-        if let Some(skills) = self.skills {
-            instructions.push_str("\n\n");
-            instructions.push_str(&skills);
-        }
+        let name: std::borrow::Cow<'static, str> = match self.name {
+            Some(name) => std::borrow::Cow::Owned(name),
+            None => std::borrow::Cow::Borrowed("agent"),
+        };
+        let instructions: std::borrow::Cow<'static, str> = match (self.instructions, self.skills) {
+            (Some(mut instructions), Some(skills)) => {
+                instructions.push_str("\n\n");
+                instructions.push_str(&skills);
+                std::borrow::Cow::Owned(instructions)
+            }
+            (None, Some(skills)) => {
+                std::borrow::Cow::Owned(format!("You are a helpful AI assistant.\n\n{skills}"))
+            }
+            (Some(instructions), None) => std::borrow::Cow::Owned(instructions),
+            (None, None) => std::borrow::Cow::Borrowed("You are a helpful AI assistant."),
+        };
 
         // Create LLM provider
         let llm = self
@@ -471,7 +479,7 @@ impl AgentBuilder {
         // Fails on duplicate names and on names that providers reject.
         let mut tools = ToolRegistry::new();
         for tool in self.tools {
-            tools.try_register(tool)?;
+            tools.try_register_arc(tool)?;
         }
 
         for tool in self.controls.approvals.keys().filter(|t| !tools.has(t)) {
@@ -491,7 +499,7 @@ impl AgentBuilder {
             Some(memory) => {
                 if self.memory_chosen {
                     tracing::warn!(
-                        agent = name,
+                        agent = %name,
                         "memory and memory_config have no effect beside with_memory"
                     );
                 }
@@ -503,7 +511,7 @@ impl AgentBuilder {
         let id = uuid::Uuid::new_v4().to_string();
         Ok(Agent {
             engine: Arc::new(Engine {
-                session_id: self.session_id.unwrap_or_else(|| id.clone()),
+                session_id: self.session_id,
                 id,
                 name,
                 instructions,
