@@ -24,8 +24,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,10 @@ logger = logging.getLogger(__name__)
 # gateway-internal serialisation control); ``owner_id`` names the mechanism.
 _DEGRADED_OWNER_KIND = "capability"
 _DEGRADED_OWNER_ID = "turn_lock:redis"
+
+
+class TurnLockUnavailableError(RuntimeError):
+    """A fail-closed distributed turn lock could not confirm a cluster-wide lease."""
 
 
 class _RedisLease:
@@ -53,6 +58,7 @@ class _RedisLease:
         self._local_lock: Optional[asyncio.Lock] = None
         self._have_remote = False
         self._renew_task: Optional[asyncio.Task] = None
+        self.degraded = False  # True when running on the in-process fallback
 
     async def __aenter__(self) -> "_RedisLease":
         from ._debounce import acquire_with_turn_handoff, release_turn_handoff
@@ -68,17 +74,31 @@ class _RedisLease:
         try:
             ttl_ms = max(1, int(self._lock._ttl * 1000))
             poll = self._lock._poll_interval
+            fail_closed = self._lock._degrade_mode == "fail_closed"
+            deadline = self._lock._clock() + self._lock._fail_closed_wait if fail_closed else 0.0
             while True:
                 try:
                     ok = await self._lock._client.set(
                         self._redis_key, self._token, nx=True, px=ttl_ms
                     )
-                except Exception as e:  # Redis outage -> fail open on local lock.
+                except Exception as e:
                     self._lock._mark_degraded(str(e))
-                    self._have_remote = False
-                    return self
+                    if not fail_closed:  # fail open on the local lock
+                        self.degraded = True
+                        self._have_remote = False
+                        return self
+                    # Fail closed: retry within the bounded wait, then refuse.
+                    remaining = deadline - self._lock._clock()
+                    if remaining <= 0:
+                        raise TurnLockUnavailableError(
+                            f"distributed turn lock unavailable for {self._local_key!r}: {e}"
+                        ) from e
+                    release_turn_handoff()
+                    await asyncio.sleep(min(poll, remaining))
+                    continue
                 if ok:
                     self._lock._clear_degraded()
+                    self.degraded = False
                     self._have_remote = True
                     # Renew the lease while the turn runs so a turn longer than
                     # ``ttl`` never lets another replica claim the same session.
@@ -163,6 +183,9 @@ class RedisTurnLock:
         prefix: str = "praison:turnlock:",
         poll_interval: float = 0.05,
         degraded_registry: Optional[Any] = None,
+        degrade_mode: str = "fail_open",
+        fail_closed_wait: float = 5.0,
+        clock: Optional[Callable[[], float]] = None,
     ) -> None:
         from .._lockmap import LockMap
 
@@ -170,11 +193,18 @@ class RedisTurnLock:
         self._ttl = float(ttl)
         if self._ttl <= 0:
             raise ValueError("ttl must be positive")
+        if degrade_mode not in ("fail_open", "fail_closed"):
+            raise ValueError(f"invalid degrade_mode {degrade_mode!r}")
+        if fail_closed_wait < 0:
+            raise ValueError("fail_closed_wait must be >= 0")
         self._prefix = prefix
         self._poll_interval = poll_interval
         self._local = LockMap()
         self._degraded_registry = degraded_registry
         self._degraded = False
+        self._degrade_mode = degrade_mode
+        self._fail_closed_wait = float(fail_closed_wait)
+        self._clock = clock or time.monotonic
 
     def _redis_key(self, key: str) -> str:
         return f"{self._prefix}{key}"
@@ -279,6 +309,30 @@ class RedisTurnLock:
             logger.debug("Failed to clear turn-lock degraded: %s", e)
 
 
+class _UnavailableRedis:
+    """Client whose ``set`` always fails (fail-closed stand-down)."""
+
+    def __init__(self, reason: str) -> None:
+        self._reason = reason
+
+    async def set(self, *args, **kwargs):
+        raise RuntimeError(self._reason)
+
+
+def _unavailable(degrade_mode: str, degraded_registry: Optional[Any], reason: str) -> Any:
+    _record_build_failure(degraded_registry, reason)
+    if degrade_mode == "fail_closed":
+        return RedisTurnLock(
+            _UnavailableRedis(reason),
+            degraded_registry=degraded_registry,
+            degrade_mode="fail_closed",
+            fail_closed_wait=0.0,
+        )
+    from .._lockmap import LockMap
+
+    return LockMap()
+
+
 def build_turn_lock(
     turn_lock_config: Optional[Any],
     redis_config: Optional[Any] = None,
@@ -306,17 +360,18 @@ def build_turn_lock(
 
     url = getattr(turn_lock_config, "url", None)
     ttl = float(getattr(turn_lock_config, "ttl", 60.0))
+    degrade_mode = str(getattr(turn_lock_config, "degrade_mode", "fail_open"))
+    fail_closed_wait = float(getattr(turn_lock_config, "fail_closed_wait", 5.0))
 
     try:
         import redis.asyncio as aioredis
     except ImportError:
         logger.warning(
             "gateway.turn_lock.backend='redis' selected but redis[asyncio] is "
-            "not installed; turns serialise per-process only. "
+            "not installed; distributed turn lock unavailable. "
             "Install with: pip install redis"
         )
-        _record_build_failure(degraded_registry, "redis package not installed")
-        return LockMap()
+        return _unavailable(degrade_mode, degraded_registry, "redis package not installed")
 
     try:
         if url:
@@ -334,14 +389,12 @@ def build_turn_lock(
         else:
             logger.warning(
                 "gateway.turn_lock.backend='redis' selected but no Redis URL or "
-                "RedisConfig is available; turns serialise per-process only."
+                "RedisConfig is available; distributed turn lock unavailable."
             )
-            _record_build_failure(degraded_registry, "no Redis connection configured")
-            return LockMap()
+            return _unavailable(degrade_mode, degraded_registry, "no Redis connection configured")
     except Exception as e:  # pragma: no cover - construction is defensive
         logger.warning("Failed to build distributed turn lock: %s", e)
-        _record_build_failure(degraded_registry, str(e))
-        return LockMap()
+        return _unavailable(degrade_mode, degraded_registry, str(e))
 
     prefix = getattr(redis_config, "prefix", "praison:") if redis_config else "praison:"
     return RedisTurnLock(
@@ -349,6 +402,8 @@ def build_turn_lock(
         ttl=ttl,
         prefix=f"{prefix}turnlock:",
         degraded_registry=degraded_registry,
+        degrade_mode=degrade_mode,
+        fail_closed_wait=fail_closed_wait,
     )
 
 

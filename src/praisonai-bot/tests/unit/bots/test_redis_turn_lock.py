@@ -23,7 +23,7 @@ import pytest
 from praisonai_bot._lockmap import LockMap
 from praisonai_bot.bots import _session
 from praisonai_bot.bots._commands import handle_stop_command
-from praisonai_bot.bots._redis_turn_lock import RedisTurnLock, build_turn_lock
+from praisonai_bot.bots._redis_turn_lock import RedisTurnLock, TurnLockUnavailableError, build_turn_lock
 from praisonai_bot.bots._session import BotSessionManager
 from praisonaiagents.gateway import TurnLockConfig
 
@@ -581,3 +581,134 @@ async def test_failed_stop_request_is_logged(replicas, monkeypatch, caplog):
         assert handle_stop_command(b, "5", "7") == SENT_TO_OTHERS
         await until(lambda: not b._remote_stop_tasks)
     assert "Failed to send a stop request" in caplog.text
+
+
+# Issue #9204 — configurable degrade posture for the distributed turn lock.
+
+
+def test_turn_lock_config_degrade_mode_roundtrip_and_validation():
+    default = TurnLockConfig.from_dict({})
+    assert default.degrade_mode == "fail_open"
+    assert default.fail_closed_wait == 5.0
+
+    parsed = TurnLockConfig.from_dict(
+        {"backend": "redis", "degrade_mode": "fail_closed", "fail_closed_wait": 2.5}
+    )
+    assert parsed.degrade_mode == "fail_closed"
+    assert parsed.fail_closed_wait == 2.5
+    assert parsed.to_dict()["degrade_mode"] == "fail_closed"
+    assert parsed.to_dict()["fail_closed_wait"] == 2.5
+
+    with pytest.raises(ValueError, match="degrade_mode"):
+        TurnLockConfig(degrade_mode="sometimes")
+    with pytest.raises(ValueError, match="fail_closed_wait"):
+        TurnLockConfig(fail_closed_wait=-1)
+
+
+def test_build_turn_lock_fail_closed_without_redis_refuses():
+    marks = []
+
+    class Reg:
+        def mark(self, owner):
+            marks.append(owner)
+
+        def clear(self, *a):
+            pass
+
+    lock = build_turn_lock(
+        TurnLockConfig(backend="redis", degrade_mode="fail_closed"),
+        None,
+        degraded_registry=Reg(),
+    )
+    assert isinstance(lock, RedisTurnLock)
+    assert marks
+
+    async def run():
+        with pytest.raises(TurnLockUnavailableError, match="turn lock"):
+            async with lock.get("k"):
+                pass
+
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_redis_turn_lock_fail_closed_refuses_after_bounded_wait():
+    marks = []
+    clears = []
+
+    class Reg:
+        def mark(self, owner):
+            marks.append(owner)
+
+        def clear(self, *a):
+            clears.append(a)
+
+    lock = RedisTurnLock(
+        BoomRedis(),
+        ttl=5.0,
+        poll_interval=0.01,
+        degraded_registry=Reg(),
+        degrade_mode="fail_closed",
+        fail_closed_wait=0.0,
+        clock=lambda: 100.0,
+    )
+    with pytest.raises(TurnLockUnavailableError, match="distributed turn lock unavailable"):
+        async with lock.get("k"):
+            pass
+
+    assert marks and not clears
+    # The in-process lock was released, so a later attempt is not wedged.
+    assert not lock._local.get("k").locked()
+
+
+@pytest.mark.asyncio
+async def test_redis_turn_lock_fail_closed_recovers_within_wait():
+    class FlakyRedis(FakeRedis):
+        def __init__(self, failures):
+            super().__init__()
+            self.failures = failures
+
+        async def set(self, *a, **k):
+            if self.failures:
+                self.failures -= 1
+                raise RuntimeError("redis down")
+            return await super().set(*a, **k)
+
+    clears = []
+
+    class Reg:
+        def mark(self, owner):
+            pass
+
+        def clear(self, *a):
+            clears.append(a)
+
+    redis = FlakyRedis(2)
+    ticks = iter(range(1000))
+    lock = RedisTurnLock(
+        redis,
+        ttl=5.0,
+        poll_interval=0.001,
+        degraded_registry=Reg(),
+        degrade_mode="fail_closed",
+        fail_closed_wait=10.0,
+        clock=lambda: float(next(ticks)),
+    )
+    async with lock.get("k") as lease:
+        assert lease.degraded is False
+        assert redis.store
+    assert clears  # degradation cleared once Redis recovered
+    assert not redis.store  # lease released
+
+
+@pytest.mark.asyncio
+async def test_fail_open_lease_reports_degraded_flag():
+    lock = RedisTurnLock(BoomRedis(), ttl=5.0, poll_interval=0.01)
+    async with lock.get("k") as lease:
+        assert lease.degraded is True
+    assert lock._degraded
+
+    healthy = RedisTurnLock(FakeRedis(), ttl=5.0, poll_interval=0.01)
+    async with healthy.get("k") as lease:
+        assert lease.degraded is False
+    assert not healthy._degraded

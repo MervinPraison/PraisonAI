@@ -1056,11 +1056,18 @@ class TurnLockConfig:
             self-healing, as the scheduler already does). Inert for ``"local"``.
         url: Optional Redis URL for the ``"redis"`` backend. When omitted the
             distributed lock reuses the gateway's configured ``RedisConfig``.
+        degrade_mode: ``"fail_open"`` (default) falls back to the per-process
+            lock on a Redis outage; ``"fail_closed"`` refuses the turn after
+            waiting up to ``fail_closed_wait`` seconds (matching the
+            fail-closed admission store).
+        fail_closed_wait: Bounded wait before a fail-closed refusal, in seconds.
     """
 
     backend: str = "local"
     ttl: float = 60.0
     url: Optional[str] = None
+    degrade_mode: str = "fail_open"
+    fail_closed_wait: float = 5.0
 
     def __post_init__(self) -> None:
         if self.backend not in ("local", "redis"):
@@ -1070,6 +1077,13 @@ class TurnLockConfig:
             )
         if not self.ttl > 0:
             raise ValueError("turn_lock ttl must be > 0")
+        if self.degrade_mode not in ("fail_open", "fail_closed"):
+            raise ValueError(
+                f"Invalid turn_lock degrade_mode {self.degrade_mode!r}; "
+                "expected 'fail_open' or 'fail_closed'"
+            )
+        if self.fail_closed_wait < 0:
+            raise ValueError("turn_lock fail_closed_wait must be >= 0")
 
     @property
     def enabled(self) -> bool:
@@ -1082,6 +1096,8 @@ class TurnLockConfig:
             "backend": self.backend,
             "ttl": self.ttl,
             "url": _MASKED if self.url else None,
+            "degrade_mode": self.degrade_mode,
+            "fail_closed_wait": self.fail_closed_wait,
         }
 
     @classmethod
@@ -1093,6 +1109,8 @@ class TurnLockConfig:
             backend=str(data.get("backend") or "local"),
             ttl=float(data.get("ttl") or 60.0),
             url=_require_unmasked(data.get("url"), "turn_lock.url"),
+            degrade_mode=str(data.get("degrade_mode") or "fail_open"),
+            fail_closed_wait=float(5.0 if data.get("fail_closed_wait") is None else data["fail_closed_wait"]),
         )
 
 
