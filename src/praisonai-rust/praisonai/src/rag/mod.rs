@@ -232,7 +232,8 @@ pub struct RAGConfig {
     pub strategy: RetrievalStrategy,
     /// Citations mode
     pub citations_mode: CitationsMode,
-    /// Enable reranking. Has no effect yet: chunks are always sorted by score
+    /// Enable lexical reranking: over-fetch candidates from the retriever and
+    /// blend query overlap with retrieval scores before truncating to `top_k`
     pub rerank: bool,
     /// Enable context compression (not implemented: querying is an error)
     pub compress: bool,
@@ -295,7 +296,7 @@ impl RAGConfig {
         self
     }
 
-    /// Enable reranking. Has no effect, see [`RAGConfig::rerank`](Self#structfield.rerank).
+    /// Enable lexical reranking before building context.
     pub fn rerank(mut self, enable: bool) -> Self {
         self.rerank = enable;
         self
@@ -538,15 +539,26 @@ impl RAG {
             return Err(Error::config("the RAG question is empty"));
         }
 
-        let found = retriever.retrieve(question, self.config.top_k).await?;
-        let mut chunks: Vec<ContextChunk> = found
+        let fetch_k = if self.config.rerank {
+            self.config.top_k.saturating_mul(3).max(self.config.top_k)
+        } else {
+            self.config.top_k
+        };
+        let found = retriever.retrieve(question, fetch_k).await?;
+        let mut items: Vec<SearchResultItem> = found
             .items
             .into_iter()
             .filter(|item| item.score >= self.config.score_threshold)
-            .map(ContextChunk::from)
             .collect();
-        chunks.sort_by(|a, b| best_first(a.score, b.score));
-        let chunks = deduplicate_chunks(chunks, 1.0);
+        items.sort_by(|a, b| best_first(a.score, b.score));
+        let mut seen = HashSet::new();
+        items.retain(|item| seen.insert(item.text.clone()));
+        let items = if self.config.rerank {
+            crate::knowledge::rerank_items(question, items, self.config.top_k)
+        } else {
+            items
+        };
+        let chunks: Vec<ContextChunk> = items.into_iter().map(ContextChunk::from).collect();
         let nothing_found = chunks.is_empty();
         let chunks = fit_chunks(chunks, self.config.max_context_tokens);
 
@@ -1206,5 +1218,73 @@ mod tests {
         assert_eq!(deduplicate_chunks(chunks(&texts), 0.9).len(), 2);
         assert_eq!(deduplicate_chunks(chunks(&texts), 0.6).len(), 1);
         assert_eq!(deduplicate_chunks(chunks(&texts), 0.0).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn aquery_with_rerank_overfetches_and_promotes_relevant_chunk() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct StubRetriever {
+            items: Vec<SearchResultItem>,
+            last_limit: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl RetrieverProtocol for StubRetriever {
+            async fn retrieve(
+                &self,
+                query: &str,
+                limit: usize,
+            ) -> Result<crate::knowledge::RetrievalResult> {
+                self.last_limit.store(limit, Ordering::Relaxed);
+                Ok(crate::knowledge::RetrievalResult::new(
+                    query,
+                    self.items.iter().take(limit).cloned().collect(),
+                    KnowledgeStrategy::Similarity,
+                ))
+            }
+
+            fn strategy(&self) -> KnowledgeStrategy {
+                KnowledgeStrategy::Similarity
+            }
+        }
+
+        let retriever = StubRetriever {
+            items: vec![
+                SearchResultItem::new("a", "weather forecast sunny skies", 0.95),
+                SearchResultItem::new("b", "quarterly budget report summary", 0.85),
+                SearchResultItem::new("c", "rust async runtime tokio scheduling", 0.40),
+            ],
+            last_limit: AtomicUsize::new(0),
+        };
+
+        // Without reranking: fetches top_k=1 and keeps the highest base-score item.
+        let llm_no_rerank = MockLlmProvider::with_response("Sunny [1].");
+        let rag_no_rerank = RAG::new()
+            .config(RAGConfig::new().top_k(1).rerank(false))
+            .build()
+            .unwrap();
+        let res = rag_no_rerank
+            .aquery("rust async runtime", &retriever, &llm_no_rerank)
+            .await
+            .unwrap();
+        assert_eq!(retriever.last_limit.load(Ordering::Relaxed), 1);
+        assert_eq!(res.context.chunks[0].content, "weather forecast sunny skies");
+
+        // With reranking: over-fetches 3 candidates and promotes the matching chunk.
+        let llm_rerank = MockLlmProvider::with_response("Tokio schedules tasks [1].");
+        let rag_rerank = RAG::new()
+            .config(RAGConfig::new().top_k(1).rerank(true))
+            .build()
+            .unwrap();
+        let res = rag_rerank
+            .aquery("rust async runtime", &retriever, &llm_rerank)
+            .await
+            .unwrap();
+        assert_eq!(retriever.last_limit.load(Ordering::Relaxed), 3);
+        assert_eq!(res.context.chunks.len(), 1);
+        assert_eq!(res.context.chunks[0].content, "rust async runtime tokio scheduling");
+        let prompt = &llm_rerank.requests()[0][1].content;
+        assert!(prompt.contains("rust async runtime tokio scheduling"), "{prompt}");
     }
 }

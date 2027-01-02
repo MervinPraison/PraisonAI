@@ -50,18 +50,31 @@ impl Default for ContextAgentConfig {
 
 /// Context strategy
 ///
-/// Only `Recent` is implemented. The others behave like it.
+/// Only `Recent` is implemented. [`ContextAgent::new`] logs a warning on other
+/// strategies and falls back to `Recent`; [`ContextAgent::try_new`] and
+/// [`ContextAgent::try_get_context`] return [`Error::Unsupported`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ContextStrategy {
     /// Keep most recent messages
     #[default]
     Recent,
-    /// Summarize older messages
+    /// Summarize older messages (unsupported; use `Recent`)
     Summarize,
-    /// Use semantic similarity
+    /// Use semantic similarity (unsupported; use `Recent`)
     Semantic,
-    /// Custom strategy
+    /// Custom strategy (unsupported; use `Recent`)
     Custom,
+}
+
+fn unsupported_context_strategy(strategy: ContextStrategy) -> Option<String> {
+    match strategy {
+        ContextStrategy::Recent => None,
+        ContextStrategy::Summarize | ContextStrategy::Semantic | ContextStrategy::Custom => {
+            Some(format!(
+                "ContextStrategy::{strategy:?}; only ContextStrategy::Recent is implemented"
+            ))
+        }
+    }
 }
 
 /// Keeps the last 100 entries of a conversation.
@@ -98,13 +111,29 @@ impl Default for ContextAgent {
 }
 
 impl ContextAgent {
-    /// Create a new context agent
+    /// Create a new context agent.
+    ///
+    /// Only [`ContextStrategy::Recent`] is implemented; other strategies log a
+    /// warning and fall back to `Recent`. Use [`try_new`](Self::try_new) to
+    /// fail fast instead.
     pub fn new(config: ContextAgentConfig) -> Self {
+        if let Some(problem) = unsupported_context_strategy(config.strategy) {
+            tracing::warn!("falling back to ContextStrategy::Recent: {problem}");
+        }
         Self {
             config,
             context: VecDeque::new(),
             max_entries: 100,
         }
+    }
+
+    /// Create a new context agent, failing with [`Error::Unsupported`] if
+    /// `config.strategy` is not [`ContextStrategy::Recent`].
+    pub fn try_new(config: ContextAgentConfig) -> Result<Self> {
+        if let Some(problem) = unsupported_context_strategy(config.strategy) {
+            return Err(Error::unsupported(problem));
+        }
+        Ok(Self::new(config))
     }
 
     /// Add an entry to context
@@ -123,7 +152,11 @@ impl ContextAgent {
         }
     }
 
-    /// The newest entries that fit in `max_tokens`, oldest first
+    /// The newest entries that fit in `max_tokens`, oldest first.
+    ///
+    /// Always applies [`ContextStrategy::Recent`]. Use
+    /// [`try_get_context`](Self::try_get_context) to fail if `config.strategy`
+    /// is unsupported.
     pub fn get_context(&self) -> Vec<&ContextEntry> {
         let mut left = self.config.max_tokens.unwrap_or(usize::MAX);
         let fits = |entry: &&ContextEntry| {
@@ -143,6 +176,16 @@ impl ContextAgent {
             .collect();
         kept.reverse();
         kept
+    }
+
+    /// Like [`get_context`](Self::get_context), or fail with
+    /// [`Error::Unsupported`] if `config.strategy` is not
+    /// [`ContextStrategy::Recent`].
+    pub fn try_get_context(&self) -> Result<Vec<&ContextEntry>> {
+        if let Some(problem) = unsupported_context_strategy(self.config.strategy) {
+            return Err(Error::unsupported(problem));
+        }
+        Ok(self.get_context())
     }
 
     /// Clear context
@@ -1123,5 +1166,36 @@ mod tests {
         assert_eq!("sqlite".parse::<MemoryBackend>().unwrap(), MemoryBackend::Sqlite);
         assert_eq!("postgres".parse::<MemoryBackend>().unwrap(), MemoryBackend::Postgres);
         assert_eq!("redis".parse::<MemoryBackend>().unwrap(), MemoryBackend::Redis);
+    }
+
+    #[test]
+    fn context_agent_try_methods_reject_unsupported_strategies() {
+        let mut recent = ContextAgent::try_new(ContextAgentConfig::default()).unwrap();
+        recent.add("user", "hello");
+        assert_eq!(recent.try_get_context().unwrap().len(), 1);
+
+        for strategy in [
+            ContextStrategy::Summarize,
+            ContextStrategy::Semantic,
+            ContextStrategy::Custom,
+        ] {
+            let config = ContextAgentConfig {
+                strategy,
+                ..Default::default()
+            };
+            assert!(
+                matches!(ContextAgent::try_new(config.clone()), Err(Error::Unsupported(_))),
+                "{strategy:?}"
+            );
+
+            // `new` remains backward-compatible while `try_get_context` fails fast.
+            let mut legacy = ContextAgent::new(config);
+            legacy.add("user", "hello");
+            assert_eq!(legacy.get_context().len(), 1);
+            assert!(
+                matches!(legacy.try_get_context(), Err(Error::Unsupported(_))),
+                "{strategy:?}"
+            );
+        }
     }
 }

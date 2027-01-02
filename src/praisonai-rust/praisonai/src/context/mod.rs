@@ -228,7 +228,7 @@ pub struct ContextConfig {
     /// Optimization strategy
     pub strategy: OptimizerStrategy,
 
-    /// Enable context monitoring. Nothing reads this
+    /// Emit structured `tracing::debug!` diagnostics when [`ContextManager::fit`] runs
     pub monitoring: bool,
 
     /// Share of the window kept free for the answer (0.0 up to, not including, 1.0)
@@ -271,7 +271,7 @@ impl ContextConfig {
         self
     }
 
-    /// Enable monitoring. Nothing reads this.
+    /// Enable structured `tracing::debug!` diagnostics during [`ContextManager::fit`].
     pub fn with_monitoring(mut self) -> Self {
         self.monitoring = true;
         self
@@ -753,7 +753,18 @@ impl ContextManager {
             .available()
             .saturating_sub(estimate_tool_schema_tokens(&schemas))
             .saturating_sub(reserved);
-        self.config.strategy.fit_turn(messages, budget, turn)
+        let fitted = self.config.strategy.fit_turn(messages, budget, turn)?;
+        if self.config.monitoring {
+            tracing::debug!(
+                model = %self.config.model,
+                budget,
+                before_messages = messages.len(),
+                after_messages = fitted.len(),
+                strategy = ?self.config.strategy,
+                "context fitted"
+            );
+        }
+        Ok(fitted)
     }
 
     /// Create with default config
@@ -1537,5 +1548,51 @@ mod tests {
         assert_eq!(LineRange::new(10, 2).line_count(), 0);
         assert_eq!(LineRange::new(3, 3).line_count(), 1);
         assert_eq!(LineRange::new(0, usize::MAX).line_count(), usize::MAX);
+    }
+
+    #[test]
+    fn monitoring_emits_debug_diagnostics_only_when_enabled() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let capture = |config: ContextConfig| -> String {
+            let buf = Buf::default();
+            let writer = buf.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let messages = [Message::user("hello"), Message::assistant("world")];
+            let manager = ContextManager::new(config);
+            tracing::subscriber::with_default(subscriber, || {
+                let fitted = manager.fit(&messages, &[]).unwrap();
+                assert_eq!(fitted.len(), 2);
+            });
+            let bytes = buf.0.lock().unwrap().clone();
+            String::from_utf8(bytes).unwrap()
+        };
+
+        let quiet = capture(ContextConfig::new().model("gpt-4o"));
+        assert!(!quiet.contains("context fitted"), "{quiet}");
+
+        let logged = capture(ContextConfig::new().model("gpt-4o").with_monitoring());
+        assert!(logged.contains("context fitted"), "{logged}");
+        assert!(logged.contains("model=gpt-4o"), "{logged}");
+        assert!(logged.contains("before_messages=2"), "{logged}");
+        assert!(logged.contains("after_messages=2"), "{logged}");
+        assert!(logged.contains("budget="), "{logged}");
+        assert!(logged.contains("strategy=Smart"), "{logged}");
     }
 }
