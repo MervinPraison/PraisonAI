@@ -443,14 +443,7 @@ class ScheduledAgentExecutor:
                 "Job configures both 'command' and 'backend'; exactly one "
                 "model-free action is allowed. Remove one and re-save."
             )
-            duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            result = JobResult(job=job, status="failed", error=err, duration=duration)
-            await asyncio.to_thread(self._audit_output, job, result)
-            await self._maybe_deliver_failure(job, result)
-            return result
+            return await self._fail(job, err, started)
         if command:
             return await self._execute_command(job, command, started)
 
@@ -491,7 +484,7 @@ class ScheduledAgentExecutor:
                 "Remove 'backend' so that an agent runs the job, or create it outside of a limited chat."
             )
             logger.warning("Skipping job '%s': %s", job.id, err)
-            return await self._fail_early(job, err, started)
+            return await self._fail(job, err, started)
         if backend_id:
             return await self._execute_backend(job, backend_id, message, started)
 
@@ -501,12 +494,12 @@ class ScheduledAgentExecutor:
         except Exception as e:
             logger.warning("Agent resolution failed for job '%s': %s", job.id, e)
             err = f"Agent resolution failed: {e}"
-            return await self._fail_early(job, err, started)
+            return await self._fail(job, err, started)
 
         if agent is None:
             err = f"No agent found for agent_id={agent_id!r}"
             logger.warning("Skipping job '%s': %s", job.id, err)
-            return await self._fail_early(job, err, started)
+            return await self._fail(job, err, started)
 
         # Model pin / drift guard: an unattended job created against one model
         # must not silently start running on whatever the default later becomes
@@ -519,18 +512,7 @@ class ScheduledAgentExecutor:
         drift, _restore_pin = self._check_model_drift(job, agent)
         if drift is not None:
             logger.warning("Job '%s' blocked by model drift: %s", job.id, drift)
-            duration = time.time() - started
-            self._runner.mark_run(
-                job, status="failed", error=drift, duration=duration,
-            )
-            if self._on_failure:
-                self._on_failure(job, drift)
-            failed = JobResult(
-                job=job, status="failed", error=drift, duration=duration,
-            )
-            await asyncio.to_thread(self._audit_output, job, failed)
-            await self._maybe_deliver_failure(job, failed)
-            return failed
+            return await self._fail(job, drift, started)
 
         # The pin above mutates the shared agent's ``llm`` for the duration of
         # this run only. From here every exit path — the pre-run gate skip, a
@@ -569,16 +551,30 @@ class ScheduledAgentExecutor:
         with recorded_turn() as turns:
             return answer_or_raise(turns, agent, await asyncio.to_thread(limited_chat))
 
-    async def _fail_early(self, job: "ScheduleJob", err: str, started: float) -> JobResult:
-        """Record, audit and announce a job that failed before it could run."""
+    async def _fail(
+        self, job: "ScheduleJob", err: str, started: float, *, held_until: Optional[float] = None,
+    ) -> JobResult:
+        """Record, audit and announce a failed run.
+
+        ``held_until`` is set when the provider's limit parked the job.
+        """
         duration = time.time() - started
         self._runner.mark_run(job, status="failed", error=err, duration=duration)
         if self._on_failure:
             self._on_failure(job, err)
         result = JobResult(job=job, status="failed", error=err, duration=duration)
         await asyncio.to_thread(self._audit_output, job, result)
-        await self._maybe_deliver_failure(job, result)
+        await self._report_failure(job, result, held_until)
         return result
+
+    async def _report_failure(
+        self, job: "ScheduleJob", result: JobResult, held_until: Optional[float],
+    ) -> None:
+        """Send the hold notice for a parked job that can still run, else the failure notice."""
+        if held_until is not None and self._runs_after(job, held_until):
+            await self._maybe_deliver_hold(job, result, held_until)
+        else:
+            await self._maybe_deliver_failure(job, result)
 
     def _skip_active_session(self, job: "ScheduleJob", started: float) -> Optional[JobResult]:
         if not self._session_is_idle(job):
@@ -728,18 +724,7 @@ class ScheduledAgentExecutor:
                 logger.warning(
                     "Job '%s' blocked by run policy: %s", job.id, scan.reason,
                 )
-                duration = time.time() - started
-                self._runner.mark_run(
-                    job, status="failed", error=err, duration=duration,
-                )
-                if self._on_failure:
-                    self._on_failure(job, err)
-                result = JobResult(
-                    job=job, status="failed", error=err, duration=duration,
-                )
-                await asyncio.to_thread(self._audit_output, job, result)
-                await self._maybe_deliver_failure(job, result)
-                return result
+                return await self._fail(job, err, started)
 
         # Execute via agent.chat() in a thread (sync-safe)
         # Wire session_target: "main" preserves context, "isolated" is fresh
@@ -831,25 +816,12 @@ class ScheduledAgentExecutor:
             result_str = "" if result is None else str(result)
         except Exception as e:
             logger.warning("Job '%s' execution failed: %s", job.id, e)
-            err = str(e)
-            duration = time.time() - started
             # Provider-quota hold: a 429 / quota failure parks the job past the
             # provider's own reset window so it stops re-firing and re-failing
-            # every tick against a benched provider. ``e`` (not ``err``) is
-            # passed so the classifier can read the response headers.
+            # every tick against a benched provider. The classifier gets ``e``
+            # itself so that it can read the response headers.
             held_until = self._maybe_hold_on_rate_limit(job, e)
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            failed = JobResult(
-                job=job, status="failed", error=err, duration=duration,
-            )
-            await asyncio.to_thread(self._audit_output, job, failed)
-            if held_until is not None and self._runs_after(job, held_until):
-                await self._maybe_deliver_hold(job, failed, held_until)
-            else:
-                await self._maybe_deliver_failure(job, failed)
-            return failed
+            return await self._fail(job, str(e), started, held_until=held_until)
         finally:
             if _restore_tools is not None:
                 _restore_tools()
@@ -1029,14 +1001,7 @@ class ScheduledAgentExecutor:
                 logger.warning(
                     "Backend job '%s' blocked by run policy: %s", job.id, scan.reason,
                 )
-                duration = time.time() - started
-                self._runner.mark_run(job, status="failed", error=err, duration=duration)
-                if self._on_failure:
-                    self._on_failure(job, err)
-                result = JobResult(job=job, status="failed", error=err, duration=duration)
-                await asyncio.to_thread(self._audit_output, job, result)
-                await self._maybe_deliver_failure(job, result)
-                return result
+                return await self._fail(job, err, started)
 
         try:
             from praisonai_bot._code_bridge import import_code_module
@@ -1050,14 +1015,7 @@ class ScheduledAgentExecutor:
                 "(pip install praisonai-code)."
             )
             logger.warning("Job '%s' %s", job.id, err)
-            duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            result = JobResult(job=job, status="failed", error=err, duration=duration)
-            await asyncio.to_thread(self._audit_output, job, result)
-            await self._maybe_deliver_failure(job, result)
-            return result
+            return await self._fail(job, err, started)
 
         try:
             from praisonaiagents.cli_backend.protocols import CliSessionBinding
@@ -1089,25 +1047,11 @@ class ScheduledAgentExecutor:
         except asyncio.TimeoutError:
             err = f"backend turn timed out after {timeout_s + 30.0:.0f}s"
             logger.warning("Job '%s' %s", job.id, err)
-            duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            result = JobResult(job=job, status="failed", error=err, duration=duration)
-            await asyncio.to_thread(self._audit_output, job, result)
-            await self._maybe_deliver_failure(job, result)
-            return result
+            return await self._fail(job, err, started)
         except Exception as e:
             err = f"backend turn failed to launch: {e}"
             logger.warning("Job '%s' %s", job.id, err)
-            duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            result = JobResult(job=job, status="failed", error=err, duration=duration)
-            await asyncio.to_thread(self._audit_output, job, result)
-            await self._maybe_deliver_failure(job, result)
-            return result
+            return await self._fail(job, err, started)
 
         duration = time.time() - started
         error = getattr(result_obj, "error", None)
@@ -1187,10 +1131,7 @@ class ScheduledAgentExecutor:
         )
         await asyncio.to_thread(self._audit_output, job, result)
         if not succeeded:
-            if held_until is not None and self._runs_after(job, held_until):
-                await self._maybe_deliver_hold(job, result, held_until)
-            else:
-                await self._maybe_deliver_failure(job, result)
+            await self._report_failure(job, result, held_until)
         return result
 
     async def _execute_command(
@@ -1223,7 +1164,7 @@ class ScheduledAgentExecutor:
         except Exception as e:  # pragma: no cover - defensive
             err = f"command failed to launch: {e}"
             logger.warning("Job '%s' %s", job.id, err)
-            return await self._fail_early(job, err, started)
+            return await self._fail(job, err, started)
 
         duration = time.time() - started
         succeeded = code == 0
