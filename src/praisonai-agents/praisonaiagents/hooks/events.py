@@ -199,6 +199,8 @@ class AfterLLMInput(HookInput):
     model: str = ""
     tokens_used: int = 0
     latency_ms: float = 0.0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
     
     def to_dict(self) -> Dict[str, Any]:
         base = super().to_dict()
@@ -207,6 +209,8 @@ class AfterLLMInput(HookInput):
             "response_length": len(self.response),
             "model": self.model,
             "tokens_used": self.tokens_used,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
             "latency_ms": self.latency_ms
         })
         return base

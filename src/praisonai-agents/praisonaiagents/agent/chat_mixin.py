@@ -1154,6 +1154,8 @@ class ChatMixin:
             ),
             tokens_used=prompt_tokens + completion_tokens if tokens_used is None else tokens_used,
             latency_ms=latency_ms if latency_ms is not None else (time.time() - start_time) * 1000,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
         )
 
     def _refused_stream_text(self, prompt, text, start_time):
