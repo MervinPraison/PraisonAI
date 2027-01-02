@@ -19,6 +19,7 @@ from praisonaiagents.cli_backend.protocols import (
 
 from ._errors import called_process_error_message
 from ._process import communicate
+from ._sessions import FolderSessions, is_stale_session_error
 
 logger = logging.getLogger(__name__)
 
@@ -26,10 +27,12 @@ logger = logging.getLogger(__name__)
 DEFAULT_CONFIG = CliBackendConfig(
     command="atomcode", args=["--output-format", "jsonl", "--no-tools"], output="jsonl")
 _PROMPT_OPTIONS = ("-p", "--prompt", "--system-prompt", "--append-system-prompt")
+# AtomCode words its errors in the language of the user; this is the Chinese for "no session matches".
+_NO_SESSION_ZH = "任何项目里都没有"
 
 
 class AtomCodeBackend:
-    """Delegate turns to AtomCode and resume logical sessions on this instance."""
+    """Delegate turns to AtomCode and resume logical sessions, also after a restart."""
 
     def __init__(self, config: Optional[CliBackendConfig] = None, unsafe: bool = False):
         """Initialize with custom or default configuration.
@@ -44,8 +47,9 @@ class AtomCodeBackend:
         if self._allow_tools:
             logger.warning("SECURITY WARNING: AtomCode backend running with tools - shell commands are not approved!")
             self.config.args = [arg for arg in self.config.args if arg != "--no-tools"]
-        # Remember the native ID for whichever session ID the caller receives.
-        self._sessions: Dict[str, str] = {}
+        # Remember the native ID for whichever session ID the caller receives. AtomCode goes back to
+        # the folder of a session that it resumes, so each folder has its own.
+        self._sessions = FolderSessions("atomcode")
 
     def capabilities(self):
         from praisonaiagents.runtime.capabilities import RuntimeCapabilityMatrix
@@ -55,13 +59,12 @@ class AtomCodeBackend:
 
     async def execute(self, prompt: str, *, session: Optional[CliSessionBinding] = None, **kwargs) -> CliBackendResult:
         session_id = session.session_id if session else None
-        is_resume = session is not None and session.is_resume
-        resume_id = None
-        if is_resume:
-            resume_id = self._sessions.get(session_id) if session_id else None
-            if resume_id is None:
-                return CliBackendResult(
-                    content="", error="AtomCode can only resume sessions bound on this backend instance.")
+        sessions = self._sessions.here(kwargs.get("cwd"))
+        resume_id = sessions.lookup(session)
+        if resume_id is None and session is not None and session.is_resume and not (
+                session_id and sessions.was_forgotten(session)):
+            return CliBackendResult(
+                content="", error="AtomCode has no session to resume under this id in this folder.")
 
         cmd = self._build_command(prompt, resume_id, **kwargs)
         failure = None
@@ -78,14 +81,13 @@ class AtomCodeBackend:
             if not error and failure and stop_reason in (None, "Stopped"):
                 error = called_process_error_message(failure)
             error = error or f"stop reason {stop_reason}"  # stderr only has hints then
+            if resume_id and (is_stale_session_error(error, tool_id=resume_id) or _NO_SESSION_ZH in error):
+                sessions.forget(session, expected_id=resume_id)
             return CliBackendResult(
                 content="", error=f"AtomCode CLI failed: {error}",
                 metadata={"command": self._shown(cmd), "return_code": failure.returncode if failure else 0})
         if native_id:
-            self._sessions[session_id or native_id] = native_id
-        elif session_id and not is_resume:
-            # This turn started a new conversation and did not identify it.
-            self._sessions.pop(session_id, None)
+            sessions.remember(CliSessionBinding(session_id=session_id or native_id), (content, native_id))
         return CliBackendResult(content=content, session_id=session_id or native_id,
                                 metadata={"command": self._shown(cmd)})
 

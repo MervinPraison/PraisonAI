@@ -1,8 +1,9 @@
-"""Sessions of the Codex, Gemini and Grok command line tools.
+"""Sessions of the command line tools, kept across restarts.
 
-Each tool gives its conversation an id of its own and reports it in its JSON
-output. Only that id can be resumed; the session id of the agent means nothing
-to the tool.
+Codex, Gemini, Grok and AtomCode give a conversation an id of their own and
+report it in their JSON output. Only that id can be resumed; the session id of
+the agent means nothing to the tool. Claude Code takes the id it is given, and
+what is kept is that it has opened a conversation under it.
 """
 
 from __future__ import annotations
@@ -277,17 +278,21 @@ class ToolSessions:
 
     def to_resume(self, session: Any) -> Optional[str]:
         """The tool's own id to go on with, or None to start a new conversation."""
-        if not session or not session.session_id:
+        tool_id = self.lookup(session)
+        if tool_id is None and session and session.session_id and getattr(session, "is_resume", False):
+            logger.warning(
+                "Session %r was evicted; starting a fresh backend conversation."
+                if self.was_forgotten(session)
+                else "Session %r not found; starting a fresh backend conversation.",
+                session.session_id,
+            )
+        return tool_id
+
+    def lookup(self, session: Any) -> Optional[str]:
+        """The id kept for ``session``, or None."""
+        if not session or not session.session_id or self.was_forgotten(session):
             return None
         sid = str(session.session_id)
-        is_resume = bool(getattr(session, "is_resume", False))
-        if sid in self._evicted:
-            if is_resume:
-                logger.warning(
-                    "Session %r was evicted; starting a fresh backend conversation.",
-                    session.session_id,
-                )
-            return None
         tool_id = self._ids.get(sid)
         if tool_id is None:
             path = self._path()
@@ -296,12 +301,11 @@ class ToolSessions:
             tool_id = persisted.get(sid)
             if tool_id is not None:
                 self._ids[sid] = tool_id
-        if tool_id is None and is_resume:
-            logger.warning(
-                "Session %r not found; starting a fresh backend conversation.",
-                session.session_id,
-            )
         return tool_id
+
+    def was_forgotten(self, session: Any) -> bool:
+        """True after ``forget``, until a new id is kept for ``session``."""
+        return str(session.session_id) in self._evicted
 
     def remember(self, session: Any, reply: Tuple[str, Optional[str]]) -> str:
         """Keep the id of ``reply`` (answer, tool id) for the next turn; return the answer."""
@@ -356,3 +360,16 @@ class ToolSessions:
         if (removed or expected is None) and not disk_has_other:
             self._evicted.add(sid)
         return removed
+
+
+class FolderSessions:
+    """For a tool that keeps each conversation with the folder that it was started in."""
+
+    def __init__(self, backend: str) -> None:
+        self._backend = backend
+        self._folders: Dict[str, ToolSessions] = {}
+
+    def here(self, cwd: Optional[str] = None) -> ToolSessions:
+        """The sessions of ``cwd``, by default the folder of the process."""
+        folder = os.path.realpath(cwd or os.getcwd())
+        return self._folders.setdefault(folder, ToolSessions(f"{self._backend}:{folder}"))

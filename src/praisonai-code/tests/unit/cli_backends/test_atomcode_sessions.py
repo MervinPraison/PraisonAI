@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import subprocess
 from unittest.mock import AsyncMock
 
 import pytest
@@ -9,6 +10,12 @@ import pytest
 from praisonaiagents import Agent
 from praisonaiagents.cli_backend.protocols import CliSessionBinding
 from praisonai_code.cli_backends.registry import resolve_cli_backend
+
+
+@pytest.fixture(autouse=True)
+def _isolate_praisonai_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "praisonai_home"))
+    monkeypatch.delenv("PRAISONAI_DATA_DIR", raising=False)
 
 
 def _backend(monkeypatch, output):
@@ -60,7 +67,7 @@ def test_native_id_returned_without_a_binding_can_be_resumed(monkeypatch):
 
 
 @pytest.mark.parametrize("is_resume", [False, True])
-def test_missing_native_id_only_retains_a_binding_on_resume(monkeypatch, is_resume):
+def test_a_turn_without_a_native_id_keeps_the_binding(monkeypatch, is_resume):
     async def check():
         backend, run = _backend(monkeypatch, _answer("atom-session"))
         binding = CliSessionBinding(session_id="logical-session")
@@ -72,18 +79,14 @@ def test_missing_native_id_only_retains_a_binding_on_resume(monkeypatch, is_resu
 
         binding.is_resume = True
         result = await backend.execute("three", session=binding)
-        if is_resume:
-            assert result.error is None
-            assert "--resume=atom-session" in run.await_args.args[0]
-            assert run.await_count == 3
-        else:
-            assert result.error and "this backend instance" in result.error
-            assert run.await_count == 2
+        assert result.error is None
+        assert "--resume=atom-session" in run.await_args.args[0]
+        assert run.await_count == 3
 
     asyncio.run(check())
 
 
-@pytest.mark.parametrize("session_id", ["logical-session", None])
+@pytest.mark.parametrize("session_id", ["never-bound", None])
 def test_unknown_resume_does_not_start_another_turn(monkeypatch, session_id):
     async def check():
         backend, _ = _backend(monkeypatch, _answer("atom-session"))
@@ -94,7 +97,7 @@ def test_unknown_resume_does_not_start_another_turn(monkeypatch, session_id):
         binding = CliSessionBinding(session_id=session_id, is_resume=True)
         result = await recreated.execute("two", session=binding)
         assert result.content == ""
-        assert result.error and "this backend instance" in result.error
+        assert result.error and "no session to resume" in result.error
         assert [(delta.type, delta.content) async for delta in recreated.stream("two", session=binding)] == [
             ("error", result.error),
         ]
@@ -108,6 +111,55 @@ def test_agent_cannot_resume_without_a_native_id_from_a_previous_turn(monkeypatc
     agent = Agent(name="dev", instructions="Reply briefly.", cli_backend=backend)
 
     assert agent.chat("one") == "ok"
-    with pytest.raises(RuntimeError, match="this backend instance"):
+    with pytest.raises(RuntimeError, match="no session to resume"):
         agent.chat("two")
     assert run.await_count == 1
+
+
+@pytest.mark.parametrize("is_resume", [False, True])
+def test_a_restart_resumes_the_stored_native_session(monkeypatch, is_resume):
+    async def check():
+        backend, _ = _backend(monkeypatch, _answer("atom-session"))
+        await backend.execute("one", session=CliSessionBinding(session_id="logical-session"))
+
+        restarted, run = _backend(monkeypatch, _answer("atom-session"))
+        binding = CliSessionBinding(session_id="logical-session", is_resume=is_resume)
+        assert (await restarted.execute("two", session=binding)).error is None
+        assert "--resume=atom-session" in run.await_args.args[0]
+
+    asyncio.run(check())
+
+
+def test_a_session_of_another_folder_is_not_resumed(monkeypatch, tmp_path):
+    """AtomCode would go back to the folder of that session, and run its tools there."""
+    async def check():
+        backend, run = _backend(monkeypatch, _answer("atom-session"))
+        binding = CliSessionBinding(session_id="logical-session")
+        await backend.execute("one", session=binding, cwd=str(tmp_path))
+        await backend.execute("two", session=binding)
+        assert not any(arg.startswith("--resume") for arg in run.await_args.args[0])
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("message", [
+    "no session matches id or name \"atom-session\" in any project",
+    "任何项目里都没有 ID 或名称为 \"atom-session\" 的会话",
+])
+def test_a_session_that_atomcode_no_longer_has_is_forgotten(monkeypatch, message):
+    async def check():
+        backend, run = _backend(monkeypatch, _answer("atom-session"))
+        binding = CliSessionBinding(session_id="logical-session")
+        await backend.execute("one", session=binding)
+
+        run.side_effect = subprocess.CalledProcessError(1, ["atomcode"], "", message.encode())
+        binding.is_resume = True
+        assert message in (await backend.execute("two", session=binding)).error
+
+        run.side_effect, run.return_value = None, _answer("new-session")
+        assert (await backend.execute("three", session=binding)).error is None
+        assert not any(arg.startswith("--resume") for arg in run.await_args.args[0])
+        await backend.execute("four", session=binding)
+        assert "--resume=new-session" in run.await_args.args[0]
+
+    asyncio.run(check())

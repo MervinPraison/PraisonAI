@@ -16,12 +16,15 @@ import logging
 from typing import Optional, List, Dict, Any, AsyncIterator
 
 from ._process import communicate, end_async_process, ends_with_program, running
+from ._sessions import FolderSessions
 
 logger = logging.getLogger(__name__)
 
 # One event is one line, with a whole message or tool result in it. asyncio allows 64 KB.
 MAX_LINE_BYTES = 64 * 1024 * 1024
 _STDERR_TAIL_MAX_BYTES = 100_000
+# What the CLI says to ``--resume`` of a conversation that it no longer has.
+_NO_CONVERSATION = "No conversation found with session ID"
 
 try:
     from praisonaiagents import CliBackendProtocol, CliBackendConfig, CliSessionBinding, CliBackendResult, CliBackendDelta
@@ -128,6 +131,18 @@ class ClaudeCodeBackend:
             if idx + 1 < len(self.config.args) and self.config.args[idx + 1] == "bypassPermissions":
                 logger.info("Overriding unsafe bypassPermissions to default mode")
                 self.config.args[idx + 1] = "default"
+        # The ids that the CLI has a conversation under, so a restart resumes them.
+        self._sessions = FolderSessions("claude-code")
+    
+    def _keep_session(self, session, cmd: List[str], cwd: Optional[str], failure: Optional[str] = None) -> None:
+        """Keep the id after a turn that worked; drop one that the CLI no longer has."""
+        session_id = session.session_id if session else None
+        if not session_id or session_id not in cmd:
+            return
+        if failure is None:
+            self._sessions.here(cwd).remember(session, ("", session_id))
+        elif f"{_NO_CONVERSATION}: {session_id}" in failure:
+            self._sessions.here(cwd).forget(session)
     
     async def execute(
         self,
@@ -154,6 +169,7 @@ class ClaudeCodeBackend:
                 stdin_data=prompt if self.config.input == "stdin" else None,
                 cwd=kwargs.get("cwd"),
             )
+            self._keep_session(session, cmd, kwargs.get("cwd"))
             
             # Parse result based on output format
             if self.config.output == "json":
@@ -196,6 +212,7 @@ class ClaudeCodeBackend:
                     error_msg = e.stderr.decode() if isinstance(e.stderr, bytes) else str(e.stderr)
                 except AttributeError:
                     error_msg = str(e.stderr)
+            self._keep_session(session, cmd, kwargs.get("cwd"), f"{error_msg}\n{e.output or ''}")
             return CliBackendResult(
                 content="",
                 error=f"Claude CLI failed: {error_msg}",
@@ -214,6 +231,7 @@ class ClaudeCodeBackend:
         process = errors = None
         guard = contextlib.ExitStack()
         finished = False
+        missing = ""  # the line of the output that says the conversation is gone
         
         try:
             process = await asyncio.create_subprocess_exec(
@@ -242,6 +260,8 @@ class ClaudeCodeBackend:
                 process.stdin.close()
             
             async for line in self._read_lines(process.stdout, deadline):
+                if _NO_CONVERSATION in line:
+                    missing = line
                 if line.strip():
                     try:
                         event = json.loads(line)
@@ -271,11 +291,14 @@ class ClaudeCodeBackend:
                 # A child that is still running may hold it
                 stderr = await asyncio.wait_for(errors, deadline - loop.time())
                 error_msg = stderr.decode(errors="replace") if stderr else f"Process exited {process.returncode}"
+                self._keep_session(kwargs.get("session"), cmd, kwargs.get("cwd"), f"{error_msg}\n{missing}")
                 yield CliBackendDelta(
                     type="error",
                     content=f"Claude CLI error: {error_msg}",
                     metadata={"return_code": process.returncode}
                 )
+            else:
+                self._keep_session(kwargs.get("session"), cmd, kwargs.get("cwd"))
             finished = True
                 
         except asyncio.TimeoutError:
@@ -331,9 +354,16 @@ class ClaudeCodeBackend:
                 cmd.extend(["--output-format", output_format])
         
         # Add session if provided
+        resume = bool(session and getattr(session, "is_resume", False))
         if session and session.session_id and self.config.session_mode != "none":
+            # ``is_resume`` only knows the turns of this process.
+            sessions = self._sessions.here(kwargs.get("cwd"))
+            if resume:
+                resume = not sessions.was_forgotten(session)
+            elif self.config.resume_args:
+                resume = sessions.lookup(session) is not None
             # Check if this is a resume scenario
-            if hasattr(session, 'is_resume') and session.is_resume and self.config.resume_args:
+            if resume and self.config.resume_args:
                 # Use resume args and substitute session_id placeholder
                 resume_cmd = []
                 for arg in self.config.resume_args:
@@ -359,7 +389,7 @@ class ClaudeCodeBackend:
             should_add_system_prompt = True
             if self.config.system_prompt_when == "first":
                 # Only add system prompt on first turn (not resume)
-                should_add_system_prompt = not (session and hasattr(session, 'is_resume') and session.is_resume)
+                should_add_system_prompt = not resume
             
             if should_add_system_prompt:
                 cmd.extend([self.config.system_prompt_arg, system_prompt])
@@ -399,7 +429,8 @@ class ClaudeCodeBackend:
         
         if process.returncode != 0:
             error_msg = stderr.decode() if stderr else f"Exit code {process.returncode}"
-            raise subprocess.CalledProcessError(process.returncode, cmd, stderr=error_msg)
+            raise subprocess.CalledProcessError(
+                process.returncode, cmd, output=stdout.decode(errors="replace"), stderr=error_msg)
         
         return stdout.decode()
     
