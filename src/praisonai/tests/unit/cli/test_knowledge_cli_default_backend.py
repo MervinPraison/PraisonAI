@@ -87,3 +87,57 @@ def test_a_source_that_is_not_stored_fails_the_command(stores, tmp_path, command
     assert f"{failed} failed source(s)" in result.output
     assert "Indexing complete" not in result.output and "Error:" not in result.output
     assert ("1 chunks" in result.output) is ("note.txt" in sources)  # the others are still stored
+
+
+@pytest.fixture
+def configs(tmp_path, monkeypatch):
+    """Record the config each command gives to Knowledge."""
+    import praisonaiagents.knowledge as core
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path / "home"))
+    recorded = []
+
+    class RecordingKnowledge:
+        def __init__(self, config=None, verbose=None):
+            recorded.append(config)
+
+        def add(self, source, **scope):
+            return {"results": [{}]}
+
+        def search(self, query, **kwargs):
+            return []
+
+    monkeypatch.setattr(core, "Knowledge", RecordingKnowledge)
+    return recorded
+
+
+CONFIG_COMMANDS = [
+    ["index", "note.txt"], ["add", "note.txt"], ["search", "Refunds"], ["search", "Refunds", "--hybrid"],
+]
+
+
+@pytest.mark.parametrize("command", CONFIG_COMMANDS)
+def test_config_file_wins_over_the_options(configs, tmp_path, command):
+    (tmp_path / "c.yaml").write_text("knowledge: {vector_store: {provider: x}, retrieval: {strategy: y}}\n")
+    result = runner.invoke(cli.app, [*command, "--config", "c.yaml"])
+    assert result.exit_code == 0, result.output
+    assert configs == [{"vector_store": {"provider": "x"}, "retrieval": {"strategy": "y"}}]
+
+
+@pytest.mark.parametrize("text", ["", "- knowledge\n", "knowledge:\n"], ids=["empty", "list", "bare_key"])
+@pytest.mark.parametrize("command", CONFIG_COMMANDS)
+def test_config_file_without_settings_counts_as_none(configs, tmp_path, command, text):
+    (tmp_path / "c.yaml").write_text(text)
+    assert runner.invoke(cli.app, command).exit_code == 0
+    result = runner.invoke(cli.app, [*command, "--config", "c.yaml"])
+    assert result.exit_code == 0, result.output
+    assert configs[1] == configs[0]
+
+
+@pytest.mark.parametrize("command", CONFIG_COMMANDS)
+def test_broken_config_file_is_reported(configs, tmp_path, command):
+    (tmp_path / "c.yaml").write_text("knowledge: [\n")
+    result = runner.invoke(cli.app, [*command, "--config", "c.yaml"])
+    assert result.exit_code == 1 and "Error:" in result.output, result.output
+    assert not configs

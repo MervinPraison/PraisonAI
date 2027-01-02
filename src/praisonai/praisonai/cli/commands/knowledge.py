@@ -42,6 +42,13 @@ def _backend_config(backend: str, collection: str) -> dict:
     return {"vector_store": _chroma_store_config(collection)}
 
 
+def _apply_config_file(knowledge_config: dict, config: Optional[Path]) -> None:
+    """Overlay the ``knowledge`` part of a ``--config`` file, if it has one."""
+    from praisonai_code.cli.commands.retrieval import _load_config
+
+    knowledge_config.update(_load_config(config).get("knowledge") or {})
+
+
 def _warn_without_chroma(console, knowledge_config: dict) -> None:
     """Say what to install when the core is about to use its SQLite store instead."""
     from importlib.util import find_spec
@@ -100,13 +107,7 @@ def knowledge_index(
             
             knowledge_config = _backend_config(backend, collection)
             
-            # Load config file if provided
-            if config and config.exists():
-                import yaml
-                with open(config) as f:
-                    file_config = yaml.safe_load(f)
-                    if "knowledge" in file_config:
-                        knowledge_config.update(file_config["knowledge"])
+            _apply_config_file(knowledge_config, config)
             
             # Initialize Knowledge
             _warn_without_chroma(console, knowledge_config)
@@ -183,13 +184,7 @@ def knowledge_search(
                     "strategy": "hybrid",
                 }
             
-            # Load config file if provided
-            if config and config.exists():
-                import yaml
-                with open(config) as f:
-                    file_config = yaml.safe_load(f)
-                    if "knowledge" in file_config:
-                        knowledge_config.update(file_config["knowledge"])
+            _apply_config_file(knowledge_config, config)
             
             # Initialize and search
             _warn_without_chroma(console, knowledge_config)
