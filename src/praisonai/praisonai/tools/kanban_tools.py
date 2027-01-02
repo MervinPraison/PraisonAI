@@ -7,6 +7,8 @@ and manage kanban tasks for multi-agent coordination and workflow management.
 All tools connect to the same SQLite kanban store as the PraisonAIUI dashboard.
 """
 
+import functools
+import inspect
 import logging
 import os
 from typing import Dict, Any, List, Optional
@@ -477,12 +479,18 @@ def create_kanban_agent_tools(board: str = "default") -> List[callable]:
 
     # Create board-specific versions of tools with board parameter pre-filled
     def _make_board_tool(tool_func, board_name):
+        @functools.wraps(tool_func)
         def wrapper(*args, **kwargs):
             if 'board' not in kwargs:
                 kwargs['board'] = board_name
             return tool_func(*args, **kwargs)
+        # Keep the real parameters in the tool schema, with this board as the default.
+        sig = inspect.signature(tool_func)
+        wrapper.__signature__ = sig.replace(parameters=[
+            p.replace(default=board_name) if p.name == 'board' else p
+            for p in sig.parameters.values()
+        ])
         wrapper.__name__ = f"{tool_func.__name__}_{board_name}"
-        wrapper.__doc__ = tool_func.__doc__
         if is_approval_required(tool_func.__name__):  # approvals go by name
             add_approval_requirement(wrapper.__name__, get_risk_level(tool_func.__name__))
         return wrapper
