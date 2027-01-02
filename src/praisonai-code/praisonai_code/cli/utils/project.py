@@ -25,11 +25,13 @@ def get_git_root(path: Optional[str] = None) -> Optional[Path]:
     start_path = Path(path) if path else Path.cwd()
     
     try:
+        # Git writes UTF-8, while Windows defaults text mode to the system code page.
         result = subprocess.run(
             ['git', 'rev-parse', '--show-toplevel'],
             cwd=start_path,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=5
         )
@@ -75,7 +77,8 @@ def _git_output(args, cwd) -> Optional[str]:
             ['git'] + args,
             cwd=cwd,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=5,
         )

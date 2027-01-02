@@ -389,7 +389,8 @@ def cmd_undo(context: CommandContext, args: str) -> Dict[str, Any]:
         result = subprocess.run(
             ["git", "diff", "--stat", "HEAD~1"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             cwd="."
         )
         if result.returncode == 0:
@@ -416,7 +417,8 @@ def cmd_diff(context: CommandContext, args: str) -> Dict[str, Any]:
         result = subprocess.run(
             ["git", "diff"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             cwd="."
         )
         if result.stdout:
