@@ -1499,7 +1499,7 @@ class ChatMixin:
         context, _ = self._get_knowledge_context(query, use_rag=True)
         errors = getattr(self, "_knowledge_errors", None)
         if errors:
-            names = ", ".join(errors)
+            names = ", ".join(str(name).strip()[:120] for name in errors)
             note = f"[Not loaded: {names}. Say so if the answer depends on them.]"
             context = f"{context}\n{note}" if context else note
         return self._with_context_block(llm_prompt, context)

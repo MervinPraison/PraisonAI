@@ -270,3 +270,105 @@ def test_chat_with_context_notice(isolated_cwd, monkeypatch):
     assert "A passage" in captured["text"]
     assert "[Not loaded: polcy.md." in captured["text"]
     assert "Say so if the answer depends on them.]" in captured["text"]
+
+
+def test_duplicate_failed_source_is_not_marked_complete(isolated_cwd, monkeypatch):
+    import praisonaiagents.knowledge.indexing as indexing
+
+    (isolated_cwd / "doc.md").write_text("Refund window is 14 days.")
+    calls = []
+
+    def fake_index_source(knowledge, source, scope, stored):
+        calls.append(source)
+        if len(calls) == 1:
+            raise ConnectionError("vector store unreachable")
+        stored[source] = [object()]
+        return None
+
+    monkeypatch.setattr(indexing, "index_source", fake_index_source)
+    agent = Agent(
+        name="s", instructions="Answer from the documents.",
+        model="gpt-4o-mini", knowledge=["doc.md", "doc.md"],
+    )
+    monkeypatch.setattr(Agent, "_KNOWLEDGE_RETRY_SECONDS", 0.01)
+
+    agent._ensure_knowledge_processed()
+    assert calls == ["doc.md"]  # processed once per attempt
+    assert "doc.md" in agent._knowledge_errors
+    assert agent._knowledge_processed is False
+
+    time.sleep(0.02)
+    agent._ensure_knowledge_processed()
+    assert agent._knowledge_errors == {}
+    assert agent._knowledge_processed is True
+
+
+def test_source_identity_preserves_distinct_filenames(isolated_cwd, monkeypatch):
+    import praisonaiagents.knowledge.indexing as indexing
+
+    (isolated_cwd / "doc.md").write_text("First document.")
+    (isolated_cwd / " doc.md").write_text("Second document.")
+    calls = []
+
+    def fake_index_source(knowledge, source, scope, stored):
+        calls.append(source)
+        stored[source] = [object()]
+        return None
+
+    monkeypatch.setattr(indexing, "index_source", fake_index_source)
+    agent = Agent(
+        name="s", instructions="Answer from the documents.",
+        model="gpt-4o-mini", knowledge=["doc.md", " doc.md"],
+    )
+
+    agent._ensure_knowledge_processed()
+    assert calls == ["doc.md", " doc.md"]
+    assert agent._knowledge_errors == {}
+    assert agent._knowledge_processed is True
+
+
+def test_auto_rag_retrieve_reports_errors(isolated_cwd, monkeypatch):
+    import praisonaiagents.knowledge.indexing as indexing
+    from praisonaiagents.agents.auto_rag_agent import AutoRagAgent
+    from praisonaiagents.rag import ContextPack
+
+    (isolated_cwd / "doc.md").write_text("Refund window is 14 days.")
+    calls = []
+
+    def fake_index_source(knowledge, source, scope, stored):
+        calls.append(source)
+        if len(calls) == 1:
+            raise ConnectionError("vector store unreachable")
+        stored[source] = [object()]
+        return None
+
+    monkeypatch.setattr(indexing, "index_source", fake_index_source)
+    monkeypatch.setattr(Agent, "_KNOWLEDGE_RETRY_SECONDS", 0.01)
+    agent = Agent(
+        name="s", instructions="Answer from the documents.",
+        model="gpt-4o-mini", knowledge=["doc.md"],
+    )
+    auto = AutoRagAgent(agent=agent)
+    monkeypatch.setattr(
+        auto.rag, "retrieve",
+        lambda *a, **k: ContextPack(context="ctx", citations=[]),
+    )
+
+    pack = auto._retrieve()
+    assert "doc.md" in (pack.metadata or {}).get("knowledge_errors", {})
+    assert agent._knowledge_processed is False
+
+    time.sleep(0.02)
+    pack = auto._retrieve()
+    assert not (pack.metadata or {}).get("knowledge_errors")
+    assert agent._knowledge_processed is True
+
+
+def test_stub_agent_without_knowledge_errors_helper_still_queries(isolated_cwd):
+    from praisonaiagents.agent.agent import _attach_knowledge_errors
+
+    class StubAgent:
+        pass
+
+    result = _attach_knowledge_errors(StubAgent(), {"num_results": 1})
+    assert result == {"num_results": 1}

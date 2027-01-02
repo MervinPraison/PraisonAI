@@ -287,13 +287,18 @@ class AutoRagAgent:
         agent_scope = _knowledge_scope(self.agent)
         if user_id:
             agent_scope["user_id"] = user_id
+        # Ingestion failures on the agent's own store must be reported and
+        # retried here too: retrieval turns call the cached RAG directly and
+        # skip Agent.retrieve() / _add_knowledge_context().
+        self.agent._ensure_knowledge_processed()
         try:
-            return retrieve(**options, **agent_scope)
+            result = retrieve(**options, **agent_scope)
         except TypeError as e:
             # A custom store that knows no agents has no entries of other agents.
             if "unexpected keyword argument 'agent_id'" not in str(e):
                 raise
-            return retrieve(**options, **scope)
+            result = retrieve(**options, **scope)
+        return self.agent._with_knowledge_errors(result)
 
     def _format_response_with_citations(
         self,

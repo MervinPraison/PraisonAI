@@ -524,6 +524,18 @@ _COMPLETION_PATTERNS = (
 _LOCAL_ENDPOINT_DEFAULT_MODEL_WARNED = False
 
 
+def _attach_knowledge_errors(agent: Any, result: Any) -> Any:
+    """Attach ingestion failures to a retrieval result when any occurred."""
+    errors = getattr(agent, "_knowledge_errors", None)
+    if (
+        result is not None
+        and errors
+        and isinstance(getattr(result, "metadata", None), dict)
+    ):
+        result.metadata = {**result.metadata, "knowledge_errors": dict(errors)}
+    return result
+
+
 class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillReviewMixin, UnifiedExecutionMixin, ToolExecutionMixin, ChatHandlerMixin, SessionManagerMixin, ChatMixin, ExecutionMixin, MemoryMixin, AsyncMemoryMixin):
     # Class-level counter for generating unique display names for nameless agents
     _agent_counter = 0
@@ -6144,10 +6156,12 @@ Your Role: {self.role}
                 return
             completed = self._knowledge_completed_sources
             failed: Dict[str, str] = {}
+            seen: set = set()
             for source in self._knowledge_sources:
                 label = self._knowledge_source_label(source)
-                if label in completed:
-                    continue  # Already ingested; retries must not duplicate it.
+                if label in completed or label in seen:
+                    continue  # Already ingested or already tried in this attempt.
+                seen.add(label)
                 error = self._process_knowledge(source, stored)
                 if error:
                     failed[label] = error
@@ -6326,7 +6340,7 @@ Your Role: {self.role}
         
         kwargs = _knowledge_call(self, kwargs)
         
-        return self._with_knowledge_errors(rag.retrieve(query, **kwargs))
+        return _attach_knowledge_errors(self, rag.retrieve(query, **kwargs))
     
     def query(self, question: str, **kwargs) -> "RAGResult":
         """
@@ -6362,7 +6376,7 @@ Your Role: {self.role}
         
         kwargs = _knowledge_call(self, kwargs)
         
-        return self._with_knowledge_errors(rag.query(question, **kwargs))
+        return _attach_knowledge_errors(self, rag.query(question, **kwargs))
     
     def rag_query(self, question: str, **kwargs) -> "RAGResult":
         """
@@ -6398,7 +6412,7 @@ Your Role: {self.role}
         # Pass agent context
         kwargs = _knowledge_call(self, kwargs)
         
-        return self._with_knowledge_errors(rag.query(question, **kwargs))
+        return _attach_knowledge_errors(self, rag.query(question, **kwargs))
     
     def chat_with_context(
         self,
@@ -6469,9 +6483,8 @@ Your Role: {self.role}
     def _knowledge_source_label(source) -> str:
         """Bounded, hashable label for a knowledge source in errors and notices."""
         text = source if isinstance(source, str) else repr(source)
-        stripped = text.strip()
-        if isinstance(source, str) and len(stripped) <= 120 and "\n" not in stripped:
-            return stripped
+        if isinstance(source, str) and len(text) <= 120 and "\n" not in text:
+            return text  # Keep whitespace: "doc.md" and " doc.md" are distinct.
         digest = hashlib.sha256(text.encode()).hexdigest()[:8]
         kind = "raw text" if isinstance(source, str) else type(source).__name__
         return f"{kind} ({digest})"
@@ -6526,14 +6539,7 @@ Your Role: {self.role}
 
     def _with_knowledge_errors(self, result):
         """Attach ingestion failures to a retrieval result when any occurred."""
-        if (
-            result is not None
-            and self._knowledge_errors
-            and isinstance(getattr(result, "metadata", None), dict)
-        ):
-            errors = dict(self._knowledge_errors)
-            result.metadata = {**result.metadata, "knowledge_errors": errors}
-        return result
+        return _attach_knowledge_errors(self, result)
 
     @staticmethod
     def _is_interactive_session() -> bool:
