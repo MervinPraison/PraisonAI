@@ -96,6 +96,11 @@ def job_tool_limits(job: Any, agent: Any) -> Iterator[Dict[str, Any]]:
             "deny_substrings, or one is not a list of names. Remove the job and add it again.", job.id,
         )
         policy = ToolPolicy(allow_tools=set())
+    if getattr(agent, "__dict__", {}).get("_cli_backend") is not None:
+        raise ValueError(
+            "An agent with 'cli_backend' cannot apply the job's tool limits ('tool_policy'). "
+            "Run the job with an agent without 'cli_backend', or create it outside of a limited chat."
+        )
     if isinstance(agent, Agent):
         # chat() adds the sandbox and skill tools to the agent, not to a list it is given.
         ensure_tools_placed(agent)
@@ -110,6 +115,12 @@ def job_tool_limits(job: Any, agent: Any) -> Iterator[Dict[str, Any]]:
             yield {"tools": kept}
         else:
             restore = BotSessionManager._apply_tool_policy(agent, policy)
+            tools = getattr(agent, "tools", None)
+            if restore is None and tools:  # None also means that the limits could not be applied
+                tools = list(tools) if isinstance(tools, (list, tuple, set, frozenset)) else [tools]
+                kept = policy.filter_tools(tools)
+                if len(kept) != len(tools) or any(a is not b for a, b in zip(kept, tools)):
+                    raise ValueError("The job's tool limits ('tool_policy') cannot be applied to this agent.")
             yield {}
     finally:
         if restore is not None:
@@ -549,8 +560,16 @@ class ScheduledAgentExecutor:
         from ..bots._turn_outcome import answer_or_raise, recorded_turn
 
         def limited_chat():
-            with job_tool_limits(job, agent) as limits:
-                return chat(message, **chat_kwargs, **limits)
+            target, call = agent, chat
+            clone = getattr(agent, "clone_for_channel", None)
+            if (getattr(job, "tool_policy", None) is not None and callable(clone)
+                    and getattr(chat, "__self__", None) is agent
+                    and "tools" not in inspect.signature(chat).parameters):
+                # Its tool list would be swapped under other turns, so limit a private copy.
+                target = clone()
+                call = getattr(target, chat.__name__)
+            with job_tool_limits(job, target) as limits:
+                return call(message, **chat_kwargs, **limits)
 
         with recorded_turn() as turns:
             return answer_or_raise(turns, agent, await asyncio.to_thread(limited_chat))

@@ -498,8 +498,12 @@ def _both_limits(turn, own):
     """``ScheduleJob.tool_policy`` for tools that pass the limits of *turn* and the job's *own*."""
     if turn is None or own is None:
         return turn if own is None else own
-    if not isinstance(own, dict):  # not readable: the job has no tools
-        return own
+    keys = ("allow_tools", "deny_tools", "deny_substrings")
+    saved = [own.get(key) for key in keys] if isinstance(own, dict) else []
+    if all(value is None for value in saved) or not all(
+            value is None or isinstance(value, list) and all(isinstance(n, str) for n in value)
+            for value in saved):
+        return own  # not readable: kept as it is, so the job has no tools
     allow = [set(p["allow_tools"]) for p in (turn, own) if p.get("allow_tools") is not None]
     return {
         "allow_tools": sorted(set.intersection(*allow)) if allow else None,

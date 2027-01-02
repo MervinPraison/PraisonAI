@@ -209,7 +209,10 @@ def turn_tool_limits() -> Optional[Dict[str, Any]]:
     scope = _turn_tool_scope.get()
     while scope is not None:  # the turn, then the turns that started it
         given = scope[1] | set(getattr(scope[0], "_framework_tool_names", ()))
-        if any(name not in given for name, _t in scope[0]._iter_active_named_tools()):
+        own = getattr(scope[0], "tools", None)
+        hosted = [t for t in own if isinstance(t, dict)] if isinstance(own, (list, tuple)) else []
+        if (any(name not in given for name, _t in scope[0]._iter_active_named_tools())
+                or (hosted and not _policy_tool_names(hosted) <= given)):
             allow = scope[1] if allow is None else scope[1] & set(allow)
         scope = scope[4]
     if allow is None and policy is None:
@@ -6183,10 +6186,9 @@ class ToolExecutionMixin:
                 names.add(tool)
             elif isinstance(tool, (list, tuple)):  # e.g. the definitions of a whole MCP server
                 pending.extend(tool)
-            elif isinstance(tool, dict):
-                fn = tool.get('function') if isinstance(tool.get('function'), dict) else tool
-                if isinstance(fn.get('name'), str):
-                    names.add(fn['name'])
+            elif isinstance(tool, dict):  # a hosted tool may have no name of its own
+                from ..gateway.protocols import ToolPolicy
+                names.add(ToolPolicy._tool_name(tool))
             elif MCP is not None and isinstance(tool, MCP):
                 try:
                     for sub in tool:

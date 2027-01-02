@@ -17,6 +17,12 @@ from praisonaiagents.tools import schedule_tools
 ONLY_LOOKUP = {"allow_tools": ["lookup"], "deny_tools": [], "deny_substrings": []}
 
 
+@pytest.fixture(autouse=True)
+def _isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
 def _job(name="check-in", **kwargs):
     return ScheduleJob(name=name, schedule=Schedule(every_seconds=60), message="go", **kwargs)
 
@@ -187,3 +193,17 @@ def test_schedule_update_gives_new_text_the_limits_of_its_turn(new_store, monkey
     assert new_store().get_by_name("unreadable").tool_policy == "x"
     schedule_tools.schedule_update("mine", message="more")
     assert new_store().get_by_name("mine").tool_policy == ONLY_LOOKUP
+
+
+def test_a_hosted_tool_left_out_of_a_turn_makes_the_turn_limited(tmp_path):
+    hosted = {"type": "web_search_preview"}
+    store = FileScheduleStore(store_dir=str(tmp_path))
+    agent, lookup, danger = _agent(store, ScriptedToolCall("lookup", {"q": "x"}), "done")
+    agent.tools = [lookup, danger, hosted]
+    agent.chat("hi", tools=[lookup, danger])
+    assert [j.tool_policy["allow_tools"] for j in store.list()] == [["danger", "lookup"]]
+
+
+@pytest.mark.parametrize("saved", [{}, {"deny_tools": "danger"}, {"allow_tools": 1}])
+def test_unreadable_saved_limits_are_not_replaced_by_those_of_a_turn(saved):
+    assert schedule_tools._both_limits(ONLY_LOOKUP, saved) == saved

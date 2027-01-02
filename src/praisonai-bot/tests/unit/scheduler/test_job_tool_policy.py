@@ -20,6 +20,12 @@ from praisonai_bot.bots.botos import BotOS
 from praisonai_bot.scheduler.executor import ScheduledAgentExecutor, job_tool_limits
 
 
+@pytest.fixture(autouse=True)
+def _isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+
+
 def _job(**kwargs):
     return ScheduleJob(name="j", schedule=Schedule(every_seconds=60), message="go", **kwargs)
 
@@ -245,3 +251,58 @@ def test_a_backend_job_with_limits_fails_and_names_the_setting(caplog):
     result = _execute("executor", None, _job(backend="claude-code", tool_policy={"allow_tools": ["lookup"]}))
     assert result.status == "failed" and "tool_policy" in result.error and "backend" in result.error
     assert result.error in caplog.text
+
+
+@pytest.mark.parametrize("value", [0, False, "", {}])
+def test_a_deny_list_that_is_not_a_list_offers_no_tool(value):
+    class Target:
+        tools = ["danger"]
+
+        def chat(self, message, tools=None):
+            return "ok"
+
+    with job_tool_limits(_job(tool_policy={"allow_tools": ["danger"], "deny_tools": value}), Target()) as limits:
+        assert limits == {"tools": []}
+
+
+def test_an_agent_with_a_cli_backend_does_not_run_a_limited_job():
+    class Target:
+        def __init__(self):
+            self._cli_backend = object()
+
+    with pytest.raises(ValueError, match="cli_backend"):
+        with job_tool_limits(_job(tool_policy={"allow_tools": []}), Target()):
+            pass
+
+
+def test_a_job_does_not_run_if_its_limits_cannot_be_applied():
+    class Fixed:
+        tools = property(lambda self: ["danger"])
+
+        def chat(self, message):
+            return "ran"
+
+    with pytest.raises(ValueError, match="cannot be applied"):
+        with job_tool_limits(_job(tool_policy={"allow_tools": []}), Fixed()):
+            pass
+
+
+def test_a_limited_job_does_not_narrow_a_shared_target():
+    seen = []
+
+    class Room:
+        def __init__(self):
+            self.tools = ["lookup", "danger"]
+
+        def clone_for_channel(self):
+            return Room()
+
+        def chat(self, message):
+            seen.append((self, list(self.tools), list(room.tools)))
+            return "ok"
+
+    room = Room()
+    job = _job(tool_policy={"allow_tools": ["lookup"]})
+    asyncio.run(ScheduledAgentExecutor._ask(room, room.chat, "go", {}, job))
+    (target, own, shared), = seen
+    assert target is not room and own == ["lookup"] and shared == ["lookup", "danger"]

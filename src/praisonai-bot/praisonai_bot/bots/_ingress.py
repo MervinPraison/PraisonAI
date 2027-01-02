@@ -125,7 +125,8 @@ class _AdmittedTurn:
                 return value
 
             allow = raw.get("allow_tools")
-            fields = {k: _names(raw.get(k) or []) for k in ("deny_tools", "deny_substrings")}
+            fields = {k: _names([] if raw.get(k) is None else raw[k])
+                      for k in ("deny_tools", "deny_substrings")}
             allow_names = None if allow is None else _names(allow)
             if None in fields.values() or (allow is not None and allow_names is None):
                 return None
