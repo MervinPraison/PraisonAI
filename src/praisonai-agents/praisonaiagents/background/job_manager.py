@@ -242,6 +242,8 @@ class BackgroundJobManager:
             ValueError: If ``job_id`` belongs to a job that is still pending
                 or running. Ids of terminal jobs may be reused.
         """
+        from ..agent.tool_execution import keep_tool_limits
+        func = keep_tool_limits(func)  # the worker thread has no turn context
         job_id = job_id or uuid.uuid4().hex[:12]
         
         # Opportunistically evict old terminal jobs so long-lived hosts

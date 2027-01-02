@@ -170,13 +170,76 @@ _active_turn_cancel: "contextvars.ContextVar[Optional[tuple]]" = contextvars.Con
     "praisonai_active_turn_cancel", default=None
 )
 
-# Per-turn tool allow-set as ``(agent, frozenset_of_names, tools, shared_by)``. Set by
+# Per-turn tool allow-set as ``(agent, frozenset_of_names, tools, shared_by, outer_scope)``. Set by
 # ``chat``/``achat`` only when the caller passed ``tools=[...]`` (e.g. a handoff
 # ``intersect`` policy) so the subset is enforced at dispatch, not only in the
 # schema sent to the model.
 _turn_tool_scope: "contextvars.ContextVar[Optional[tuple]]" = contextvars.ContextVar(
     "praisonai_turn_tool_scope", default=None
 )
+
+# ``(agent, policy)`` of the turn in this context: the tool policy of its gateway route, or of the
+# scheduled job it runs. The agent is ``None`` on a thread that only keeps the limits of the turn.
+route_tool_policy: "contextvars.ContextVar[Optional[tuple]]" = contextvars.ContextVar(
+    "praisonai_route_tool_policy", default=None
+)
+
+
+def _policy_tool_names(tools) -> set:
+    """Names that ``ToolPolicy`` uses for *tools*, with an MCP server's tools one by one."""
+    from ..gateway.protocols import ToolPolicy
+    server = _loaded_mcp_class() or ()
+    each = [t for tool in tools for t in (tool if isinstance(tool, server) else [tool])]
+    return {t.__name__ if isinstance(getattr(t, "__original_name__", None), str) else ToolPolicy._tool_name(t)
+            for t in each}
+
+
+def turn_tool_limits() -> Optional[Dict[str, Any]]:
+    """Limits that this turn puts on its agent's tools, as ``ScheduleJob.tool_policy``, else ``None``."""
+    agent, policy = route_tool_policy.get() or (None, None)
+    if policy is not None:
+        from ..gateway.protocols import ToolPolicy
+        if type(policy) is ToolPolicy and policy.is_noop:  # a subclass may have rules of its own
+            policy = None
+    allow, tools = getattr(policy, "allow_tools", None), getattr(agent, "tools", None)
+    if policy is not None and tools is not None:
+        # By name, because the job may run on another agent.
+        tools = list(tools) if isinstance(tools, (list, tuple, set, frozenset)) else [tools]
+        allow = _policy_tool_names(policy.filter_tools(tools))
+    scope = _turn_tool_scope.get()
+    while scope is not None:  # the turn, then the turns that started it
+        given = scope[1] | set(getattr(scope[0], "_framework_tool_names", ()))
+        own = getattr(scope[0], "tools", None)
+        hosted = [t for t in own if isinstance(t, dict)] if isinstance(own, (list, tuple)) else []
+        if (any(name not in given for name, _t in scope[0]._iter_active_named_tools())
+                or (hosted and not _policy_tool_names(hosted) <= given)):
+            allow = scope[1] if allow is None else scope[1] & set(allow)
+        scope = scope[4]
+    if allow is None and policy is None:
+        return None
+    return {
+        "allow_tools": None if allow is None else sorted(allow),
+        "deny_tools": sorted(getattr(policy, "deny_tools", ())),
+        "deny_substrings": list(getattr(policy, "deny_substrings", ())),
+    }
+
+
+def keep_tool_limits(func):
+    """Wrap *func* so that a job it makes on another thread has the limits of this turn."""
+    limits = turn_tool_limits()
+    if limits is None:
+        return func
+    from ..gateway.protocols import ToolPolicy
+    policy = ToolPolicy(**limits)
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        token = route_tool_policy.set((None, policy))
+        try:
+            return func(*args, **kwargs)
+        finally:
+            route_tool_policy.reset(token)
+    return wrapper
 
 
 def _tools_shared_with(agent) -> tuple:
@@ -6086,7 +6149,8 @@ class ToolExecutionMixin:
             t for t in (tools if isinstance(tools, (list, tuple)) else [tools])
             if not isinstance(t, (str, dict))
         )
-        return _turn_tool_scope.set((self, self._turn_tool_names(tools), objs, getattr(tools, "shared_by", ())))
+        return _turn_tool_scope.set((self, self._turn_tool_names(tools), objs, getattr(tools, "shared_by", ()),
+                                     _turn_tool_scope.get()))
 
     def _turn_scope_tools(self):
         """Tool objects passed for the current turn via ``tools=`` (empty when none)."""
@@ -6122,10 +6186,9 @@ class ToolExecutionMixin:
                 names.add(tool)
             elif isinstance(tool, (list, tuple)):  # e.g. the definitions of a whole MCP server
                 pending.extend(tool)
-            elif isinstance(tool, dict):
-                fn = tool.get('function') if isinstance(tool.get('function'), dict) else tool
-                if isinstance(fn.get('name'), str):
-                    names.add(fn['name'])
+            elif isinstance(tool, dict):  # a hosted tool may have no name of its own
+                from ..gateway.protocols import ToolPolicy
+                names.add(ToolPolicy._tool_name(tool))
             elif MCP is not None and isinstance(tool, MCP):
                 try:
                     for sub in tool:

@@ -1888,6 +1888,16 @@ class BotSessionManager:
         return _restore
 
     @staticmethod
+    def _note_tool_policy(agent: "Agent", tool_policy: Optional[Any]) -> Optional[Callable[[], None]]:
+        """Let a job that the turn schedules keep *tool_policy*; returns the undo."""
+        try:
+            from praisonaiagents.agent.tool_execution import route_tool_policy
+        except ImportError:  # older core: no ``tool_policy`` on jobs
+            return None
+        limits = callable(getattr(tool_policy, "filter_tools", None))
+        return partial(route_tool_policy.reset, route_tool_policy.set((agent, tool_policy) if limits else None))
+
+    @staticmethod
     def _freeze_authority(agent: Any, tool_policy: Optional[Any]) -> Optional[Dict[str, Any]]:
         """Serialise the turn's admitted authority (Issue #7159).
 
@@ -2558,6 +2568,7 @@ class BotSessionManager:
                         _lent = None
                         _restore_tools = None
                         _restore_model = None
+                        _forget_policy = None
                         _clarify_token = None
                         _clarify_asked: List[Any] = []
                         _worker_future = None
@@ -2582,6 +2593,7 @@ class BotSessionManager:
                             # shared Agent instance never leaks a scoped toolset
                             # to another turn.
                             _restore_tools = self._apply_tool_policy(agent, tool_policy)
+                            _forget_policy = self._note_tool_policy(agent, tool_policy)
 
                             # Apply a per-user model override (set via the /model
                             # command) for the duration of this turn only. The
@@ -2873,6 +2885,8 @@ class BotSessionManager:
                                 from praisonaiagents.tools.clarify import reset_clarify_handler
                                 reset_clarify_handler(_clarify_token)
                                 _clarify_token = None
+                            if _forget_policy is not None:
+                                _forget_policy()
                             # A cancelled/timed-out executor worker can still be
                             # running with this turn's messages. Do not restore
                             # the shared client or release the agent lock until

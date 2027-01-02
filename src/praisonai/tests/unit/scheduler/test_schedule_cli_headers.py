@@ -86,3 +86,16 @@ def test_schedule_describe_prints_store_header_and_keeps_json(cli):
     result = runner.invoke(app, ["describe", "nightly", "--json"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.output)["id"] == "abc123"
+
+
+def test_schedule_describe_shows_the_tool_limits_of_a_job(cli):
+    from praisonaiagents.tools import schedule_tools
+
+    app, _ = cli
+    result = CliRunner().invoke(app, ["describe", "nightly"])
+    assert "tool limits" not in result.output
+    schedule_tools._get_store().get("abc123").tool_policy = {"allow_tools": ["lookup"]}
+    result = CliRunner().invoke(app, ["describe", "nightly"])
+    assert 'tool limits: {"allow_tools": ["lookup"]}' in result.output
+    result = CliRunner().invoke(app, ["describe", "nightly", "--json"])
+    assert json.loads(result.output)["tool_policy"] == {"allow_tools": ["lookup"]}

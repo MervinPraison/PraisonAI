@@ -623,6 +623,7 @@ def _build_execution_context(agents_instance, task_id, skip_memory_init=False):
         from ..agent.tools_placement import ensure_tools_placed
 
         ensure_tools_placed(executor_agent)
+    getattr(executor_agent, "_ensure_skills_ready", lambda: None)()  # adds the skill tools
 
     # Ensure tools are available from both task and agent (create copy to avoid mutation)
     tools = list(task.tools or [])
@@ -1744,6 +1745,9 @@ class AgentTeam(SpawnAnnounceProtocol):
         # the helper from falling back to the *synchronous* initialize_memory()
         # (which would block the event loop and duplicate a failed backend attempt)
         # when the async init above did not populate task.memory.
+        pending = getattr(task.agent, '_skills_pending', None)
+        if pending is not None and pending() is True:  # reads skill files, so not on the event loop
+            await asyncio.to_thread(task.agent._ensure_skills_ready)
         context = _build_execution_context(self, task_id, skip_memory_init=True)
         if task_id in self._task_forks:  # see _run_async_batch; a retry keeps its fork
             if self._task_forks[task_id] is None:

@@ -10012,7 +10012,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
         # The fallback path above goes through chat(), which runs its own
         # after-turn pipeline; only a completed stream sets _finished_text.
         if _finished_text is not None:
-            self._finish_stream_turn(prompt, _finished_text, _turn_started)
+            scope_token = self._enter_turn_tool_scope(tools)
+            try:
+                self._finish_stream_turn(prompt, _finished_text, _turn_started)
+            finally:
+                self._exit_turn_tool_scope(scope_token)
         if getattr(_stream_cancel_token, "_observed", False):
             return "cancelled"  # recorded as chat() records it, though a notice ended the stream
 

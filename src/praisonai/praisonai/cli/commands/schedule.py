@@ -820,6 +820,7 @@ def schedule_describe(
             payload["agent_id"] = store_job.agent_id
             payload["principal"] = getattr(store_job, "principal", None)
             payload["delete_after_run"] = getattr(store_job, "delete_after_run", False)
+            payload["tool_policy"] = getattr(store_job, "tool_policy", None)
             print(_json.dumps(payload))
             raise typer.Exit(0)
         status = "enabled" if store_job.enabled else "paused"
@@ -832,6 +833,9 @@ def schedule_describe(
             output.print_info(f"  agent:       {store_job.agent_id}")
         if getattr(store_job, "delete_after_run", False):
             output.print_info("  one-shot:    yes (delete_after_run)")
+        if getattr(store_job, "tool_policy", None) is not None:
+            import json as _json
+            output.print_info(f"  tool limits: {_json.dumps(store_job.tool_policy)}")
         if store_job.message:
             output.print_info(f"  message:     {store_job.message}")
         raise typer.Exit(0)
