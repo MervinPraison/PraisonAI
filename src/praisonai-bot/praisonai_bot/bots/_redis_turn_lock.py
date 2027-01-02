@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 import uuid
 from typing import Any, Callable, Optional
@@ -75,7 +76,8 @@ class _RedisLease:
             ttl_ms = max(1, int(self._lock._ttl * 1000))
             poll = self._lock._poll_interval
             fail_closed = self._lock._degrade_mode == "fail_closed"
-            deadline = self._lock._clock() + self._lock._fail_closed_wait if fail_closed else 0.0
+            deadline: Optional[float] = None  # starts at the first Redis error
+            saw_error = False
             while True:
                 try:
                     ok = await self._lock._client.set(
@@ -88,7 +90,11 @@ class _RedisLease:
                         self._have_remote = False
                         return self
                     # Fail closed: retry within the bounded wait, then refuse.
-                    remaining = deadline - self._lock._clock()
+                    saw_error = True
+                    now = self._lock._clock()
+                    if deadline is None:
+                        deadline = now + self._lock._fail_closed_wait
+                    remaining = deadline - now
                     if remaining <= 0:
                         raise TurnLockUnavailableError(
                             f"distributed turn lock unavailable for {self._local_key!r}: {e}"
@@ -96,6 +102,10 @@ class _RedisLease:
                     release_turn_handoff()
                     await asyncio.sleep(min(poll, remaining))
                     continue
+                if not ok and saw_error and await self._recover_own_lease(ttl_ms):
+                    # SET may have committed before its reply was lost: renew
+                    # the key we already own instead of waiting out its TTL.
+                    ok = True
                 if ok:
                     self._lock._clear_degraded()
                     self.degraded = False
@@ -112,6 +122,16 @@ class _RedisLease:
             if self._local_lock.locked():
                 self._local_lock.release()
             raise
+
+    async def _recover_own_lease(self, ttl_ms: int) -> bool:
+        """Whether Redis already holds this lease's token from an errored SET."""
+        try:
+            if await self._lock._client.get(self._redis_key) != self._token:
+                return False
+            await self._lock._renew_remote(self._redis_key, self._token, ttl_ms)
+            return True
+        except Exception:  # treat as an ordinary contention round; retry SET
+            return False
 
     async def _renew_loop(self) -> None:
         """Extend our lease at ~ttl/3 so a long turn keeps the session (owner-checked)."""
@@ -195,8 +215,8 @@ class RedisTurnLock:
             raise ValueError("ttl must be positive")
         if degrade_mode not in ("fail_open", "fail_closed"):
             raise ValueError(f"invalid degrade_mode {degrade_mode!r}")
-        if fail_closed_wait < 0:
-            raise ValueError("fail_closed_wait must be >= 0")
+        if not math.isfinite(fail_closed_wait) or fail_closed_wait < 0:
+            raise ValueError("fail_closed_wait must be finite and >= 0")
         self._prefix = prefix
         self._poll_interval = poll_interval
         self._local = LockMap()

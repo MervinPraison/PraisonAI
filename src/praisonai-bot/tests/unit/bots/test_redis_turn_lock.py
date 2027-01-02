@@ -712,3 +712,122 @@ async def test_fail_open_lease_reports_degraded_flag():
     async with healthy.get("k") as lease:
         assert lease.degraded is False
     assert not healthy._degraded
+
+
+def test_turn_lock_config_and_lock_reject_non_finite_wait():
+    for bad in (float("inf"), float("nan"), float("-inf")):
+        with pytest.raises(ValueError, match="fail_closed_wait"):
+            TurnLockConfig(fail_closed_wait=bad)
+        with pytest.raises(ValueError, match="fail_closed_wait"):
+            TurnLockConfig.from_dict({"fail_closed_wait": bad})
+        with pytest.raises(ValueError, match="fail_closed_wait"):
+            RedisTurnLock(FakeRedis(), fail_closed_wait=bad)
+    # Zero stays valid for an immediate refusal.
+    assert TurnLockConfig(fail_closed_wait=0.0).fail_closed_wait == 0.0
+
+
+@pytest.mark.asyncio
+async def test_fail_closed_outage_budget_starts_at_first_error():
+    class Clock:
+        now = 0.0
+
+        def __call__(self):
+            return self.now
+
+    class ScriptedRedis(FakeRedis):
+        def __init__(self, clock):
+            super().__init__()
+            self.clock = clock
+            self.actions = ["busy", "error", "ok"]
+
+        async def set(self, key, value, nx=False, px=None):
+            action = self.actions.pop(0)
+            if action == "busy":
+                # Healthy contention for another replica takes longer than the
+                # outage wait before Redis errors for the first time.
+                self.clock.now += 6.0
+                return None
+            if action == "error":
+                raise RuntimeError("redis down")
+            return await super().set(key, value, nx=nx, px=px)
+
+    clock = Clock()
+    redis = ScriptedRedis(clock)
+    lock = RedisTurnLock(
+        redis,
+        ttl=5.0,
+        poll_interval=0.001,
+        degrade_mode="fail_closed",
+        fail_closed_wait=5.0,
+        clock=clock,
+    )
+
+    async with lock.get("k") as lease:
+        assert lease.degraded is False
+    assert redis.actions == []
+
+
+@pytest.mark.asyncio
+async def test_fail_closed_recovers_own_lease_after_lost_set_reply():
+    class LostReplyRedis(FakeRedis):
+        def __init__(self):
+            super().__init__()
+            self.lost = True
+
+        async def set(self, key, value, nx=False, px=None):
+            if self.lost:
+                self.lost = False
+                await super().set(key, value, nx=nx, px=px)
+                raise RuntimeError("connection lost after SET")
+            return await super().set(key, value, nx=nx, px=px)
+
+    lock = RedisTurnLock(
+        LostReplyRedis(),
+        ttl=5.0,
+        poll_interval=0.001,
+        degrade_mode="fail_closed",
+        fail_closed_wait=1.0,
+    )
+
+    async def acquire():
+        async with lock.get("k") as lease:
+            return lease.degraded
+
+    # Recovering the token we already wrote must not wait out the 5s TTL.
+    assert await asyncio.wait_for(acquire(), timeout=0.5) is False
+
+
+@pytest.mark.asyncio
+async def test_fail_closed_schedule_append_retries_after_refusal():
+    class FailOnceRedis(FakeRedis):
+        def __init__(self):
+            super().__init__()
+            self.fail = True
+
+        async def set(self, key, value, nx=False, px=None):
+            if self.fail:
+                self.fail = False
+                raise RuntimeError("redis down")
+            return await super().set(key, value, nx=nx, px=px)
+
+    redis = FailOnceRedis()
+    lock = RedisTurnLock(
+        redis,
+        ttl=5.0,
+        poll_interval=0.001,
+        degrade_mode="fail_closed",
+        fail_closed_wait=0.0,
+    )
+    manager = BotSessionManager(platform="telegram", turn_lock_map=lock)
+    manager._APPEND_RETRY_INITIAL_SECONDS = 0.001
+    manager._APPEND_RETRY_MAX_SECONDS = 0.005
+
+    await manager._append_delivered_exchange("user-1", "question", "reply")
+    assert manager._pending_append_tasks  # refusal scheduled a retry
+    tasks = list(manager._pending_append_tasks)
+    await asyncio.wait_for(asyncio.gather(*tasks), timeout=1.0)
+
+    history = manager._read_exported_history("user-1")
+    assert [row["role"] for row in history] == ["user", "assistant"]
+    assert history[0]["content"] == "question"
+    assert history[1]["content"] == "reply"

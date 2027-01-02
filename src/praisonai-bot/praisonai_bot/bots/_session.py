@@ -31,6 +31,7 @@ from decimal import Decimal, InvalidOperation
 from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 from .._lockmap import LockMap
+from ._redis_turn_lock import TurnLockUnavailableError
 from ._model_override import (
     MODEL_OVERRIDE_METADATA_KEY,
     ModelOverride,
@@ -368,6 +369,10 @@ def warn_unlinked_memories(*agents: Any) -> None:
 
 
 class BotSessionManager:
+    # Backoff for retrying a schedule continuation append while a fail-closed
+    # distributed turn lock is unavailable (the append still takes the lease).
+    _APPEND_RETRY_INITIAL_SECONDS = 1.0
+    _APPEND_RETRY_MAX_SECONDS = 30.0
     """Lightweight per-user session store for bot agents.
 
     Usage inside a bot message handler::
@@ -444,6 +449,7 @@ class BotSessionManager:
         self._bot_key = ""
         self._last_active: Dict[str, float] = {}
         self._mirror_tasks: set = set()  # saves started by _add_mirror_entry_sync
+        self._pending_append_tasks: set = set()  # refused appends waiting for the turn lock
         self._job_turn_tasks: set = set()  # turns started by finished background jobs
         self._last_reset: Dict[str, float] = {}  # Track last reset time per user
         # Issue #3804: per-session in-flight turn counter (storage_key -> depth).
@@ -4416,6 +4422,20 @@ class BotSessionManager:
     async def _append_delivered_exchange(
         self, key: str, prompt: str, result: str,
     ) -> None:
+        try:
+            await self._append_delivered_exchange_locked(key, prompt, result)
+        except TurnLockUnavailableError:
+            # A fail-closed lock refused the lease; schedule a retry so the
+            # delivered exchange is not lost from the continuation history.
+            task = asyncio.get_running_loop().create_task(
+                self._retry_append_delivered_exchange(key, prompt, result)
+            )
+            self._pending_append_tasks.add(task)
+            task.add_done_callback(self._pending_append_tasks.discard)
+
+    async def _append_delivered_exchange_locked(
+        self, key: str, prompt: str, result: str,
+    ) -> None:
         async with self._locks.get(key):
             # Let a failed read abort the append rather than replace history.
             history = (
@@ -4428,6 +4448,21 @@ class BotSessionManager:
             ))
             self._save_history_for_key(key, history)
             self._last_active[key] = time.monotonic()
+
+    async def _retry_append_delivered_exchange(
+        self, key: str, prompt: str, result: str,
+    ) -> None:
+        delay = self._APPEND_RETRY_INITIAL_SECONDS
+        while True:
+            await asyncio.sleep(delay)
+            try:
+                await self._append_delivered_exchange_locked(key, prompt, result)
+                return
+            except TurnLockUnavailableError:
+                delay = min(delay * 2, self._APPEND_RETRY_MAX_SECONDS)
+            except Exception:
+                logger.warning("BotOS: scheduled delivery history update failed", exc_info=True)
+                return
 
     def seed_history(
         self, storage_key: str, history: List[Dict[str, Any]]

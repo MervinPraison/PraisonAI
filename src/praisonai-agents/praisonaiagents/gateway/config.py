@@ -4,6 +4,7 @@ Gateway Configuration for PraisonAI Agents.
 Provides configuration dataclasses for gateway and session settings.
 """
 
+import math
 from ..errors import PraisonAIError
 from dataclasses import dataclass, field
 from typing import (
@@ -1082,8 +1083,8 @@ class TurnLockConfig:
                 f"Invalid turn_lock degrade_mode {self.degrade_mode!r}; "
                 "expected 'fail_open' or 'fail_closed'"
             )
-        if self.fail_closed_wait < 0:
-            raise ValueError("turn_lock fail_closed_wait must be >= 0")
+        if not math.isfinite(self.fail_closed_wait) or self.fail_closed_wait < 0:
+            raise ValueError("turn_lock fail_closed_wait must be finite and >= 0")
 
     @property
     def enabled(self) -> bool:
