@@ -1,11 +1,13 @@
 //! Run workflow from YAML file
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use futures::future::join_all;
 use praisonai::{Agent, LlmConfig, Process};
-use serde::Deserialize;
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 
 use super::{ask, Show};
 use crate::output;
@@ -21,10 +23,86 @@ struct WorkflowYaml {
     name: Option<String>,
     #[serde(default)]
     process: Process,
+    /// Name of the manager agent for `process: hierarchical`.
+    manager: Option<String>,
+    #[serde(deserialize_with = "deserialize_agents")]
     agents: Vec<AgentYaml>,
     /// What to do, in order. Without it every agent runs once, in the order listed.
     #[serde(default, alias = "workflow")]
     steps: Vec<StepYaml>,
+}
+
+/// Agent entry inside a YAML mapping (`agents: { writer: { role: ... } }`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentMapEntry {
+    name: Option<String>,
+    role: Option<String>,
+    instructions: Option<String>,
+    model: Option<String>,
+    #[serde(default)]
+    tools: Vec<String>,
+}
+
+/// Accepts either a sequence (`agents: [{name: a, ...}]`) or a Python-style
+/// mapping (`agents: { a: {role: ..., ...} }`), preserving declaration order.
+fn deserialize_agents<'de, D>(deserializer: D) -> std::result::Result<Vec<AgentYaml>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct AgentsVisitor;
+
+    impl<'de> Visitor<'de> for AgentsVisitor {
+        type Value = Vec<AgentYaml>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a sequence or mapping of agents")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut agents = Vec::new();
+            while let Some(agent) = seq.next_element()? {
+                agents.push(agent);
+            }
+            Ok(agents)
+        }
+
+        fn visit_map<M>(self, mut map: M) -> std::result::Result<Self::Value, M::Error>
+        where
+            M: MapAccess<'de>,
+        {
+            let mut agents = Vec::new();
+            while let Some((key, entry)) = map.next_entry::<String, Option<AgentMapEntry>>()? {
+                let entry = entry.unwrap_or(AgentMapEntry {
+                    name: None,
+                    role: None,
+                    instructions: None,
+                    model: None,
+                    tools: Vec::new(),
+                });
+                if let Some(inner) = &entry.name {
+                    if inner != &key {
+                        return Err(de::Error::custom(format!(
+                            "agent {key:?} has conflicting `name: {inner:?}`"
+                        )));
+                    }
+                }
+                agents.push(AgentYaml {
+                    name: key,
+                    role: entry.role,
+                    instructions: entry.instructions,
+                    model: entry.model,
+                    tools: entry.tools,
+                });
+            }
+            Ok(agents)
+        }
+    }
+
+    deserializer.deserialize_any(AgentsVisitor)
 }
 
 /// Agent definition from YAML
@@ -159,9 +237,78 @@ pub async fn run(file: String, config: LlmConfig, verbose: bool) -> Result<()> {
         .with_context(|| format!("cannot read {file}"))?;
     let workflow =
         WorkflowYaml::parse(&content).with_context(|| format!("invalid workflow file {file}"))?;
-    let agents = workflow
+    if workflow.manager.is_some() && workflow.process != Process::Hierarchical {
+        anyhow::bail!(
+            "invalid workflow file {file}: `manager` can only be set with `process: hierarchical`"
+        );
+    }
+
+    let mut agents = workflow
         .agents(&config)
         .with_context(|| format!("invalid workflow file {file}"))?;
+
+    if workflow.process == Process::Hierarchical {
+        let Some(manager_name) = workflow.manager.as_deref() else {
+            anyhow::bail!(
+                "invalid workflow file {file}: `process: hierarchical` is not supported by \
+                 `run` without a `manager` agent. Name one with `manager: <agent>`, or use \
+                 `sequential` or `parallel`"
+            );
+        };
+        let task = hierarchical_task(&workflow, &agents)
+            .with_context(|| format!("invalid workflow file {file}"))?;
+        let manager = agents.remove(manager_name).with_context(|| {
+            let known: Vec<_> = workflow.agents.iter().map(|a| &a.name).collect();
+            format!(
+                "invalid workflow file {file}: there is no manager agent {manager_name:?}; \
+                 `agents` has {known:?}"
+            )
+        })?;
+        let workers: Vec<Agent> = workflow
+            .agents
+            .iter()
+            .filter(|spec| spec.name != manager_name)
+            .filter_map(|spec| agents.remove(spec.name.as_str()))
+            .collect();
+        anyhow::ensure!(
+            !workers.is_empty(),
+            "invalid workflow file {file}: `process: hierarchical` needs at least one worker \
+             agent besides manager {manager_name:?}"
+        );
+        if verbose {
+            output::note_line(&format!(
+                "Workflow {:?}: manager {:?}, {} worker(s), Hierarchical",
+                workflow.name.as_deref().unwrap_or("unnamed"),
+                manager_name,
+                workers.len(),
+            ))
+            .await;
+        }
+        for worker in workers {
+            let tool_name = format!(
+                "delegate_to_{}",
+                worker
+                    .name()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                    .collect::<String>()
+            );
+            let description = format!(
+                "Delegate a subtask to agent '{}'. {}",
+                worker.name(),
+                worker.instructions()
+            );
+            manager
+                .try_add_tool(Arc::new(worker).as_tool(tool_name, description))
+                .await
+                .with_context(|| format!("invalid workflow file {file}"))?;
+        }
+        ask(&manager, &task, Show::Stream, verbose)
+            .await
+            .with_context(|| format!("manager {manager_name:?} failed"))?;
+        return Ok(());
+    }
+
     let steps = workflow
         .plan(&agents)
         .with_context(|| format!("invalid workflow file {file}"))?;
@@ -180,11 +327,23 @@ pub async fn run(file: String, config: LlmConfig, verbose: bool) -> Result<()> {
     match workflow.process {
         Process::Sequential => run_in_order(&steps, verbose).await,
         Process::Parallel => run_together(&steps, verbose).await,
-        Process::Hierarchical => anyhow::bail!(
-            "invalid workflow file {file}: `process: hierarchical` is not supported by \
-             `run`, because no manager agent can be named. Use `sequential` or `parallel`"
-        ),
+        Process::Hierarchical => unreachable!("handled above"),
     }
+}
+
+fn hierarchical_task(workflow: &WorkflowYaml, agents: &HashMap<&str, Agent>) -> Result<String> {
+    if workflow.steps.is_empty() {
+        return Ok(DEFAULT_ACTION.to_string());
+    }
+    let steps = workflow.plan(agents)?;
+    if steps.len() == 1 {
+        return Ok(steps[0].action.to_string());
+    }
+    Ok(steps
+        .iter()
+        .map(|step| format!("- {} ({}): {}", step.label, step.agent.name(), step.action))
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 /// Each step gets the output of the one before. The last answer is the result.
