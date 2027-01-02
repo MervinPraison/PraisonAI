@@ -178,13 +178,21 @@ class UnifiedDelivery:
             try:
                 msg = await self.bot.send_message(channel_id, chunk, **kwargs)
             except Exception as exc:
-                if idx > 0:
+                is_partial = bool(getattr(exc, "_partial_delivery", False)) or isinstance(
+                    exc, PartialDeliveryError
+                )
+                if len(chunks) > 1:
                     await self._park_unsent_chunks(
                         channel_id,
                         chunks[idx:],
                         exc,
                         thread_id=kwargs.get("thread_id", ""),
+                        reply_to=kwargs.get("reply_to", "") if (idx == 0 and not is_partial) else "",
+                        redelivery_only=(idx == 0 and not is_partial),
+                        original_text=text if idx == 0 else None,
+                        preserve_inner_progress=is_partial,
                     )
+                if idx > 0:
                     marked = mark_partial_delivery(exc)
                     if marked is not exc:
                         raise marked from exc
@@ -325,6 +333,11 @@ class UnifiedDelivery:
         unsent_from_failed: List[str],
         exc: BaseException,
         thread_id: str = "",
+        *,
+        reply_to: str = "",
+        redelivery_only: bool = False,
+        original_text: Optional[str] = None,
+        preserve_inner_progress: bool = False,
     ) -> None:
         """Best-effort park unsent chunks after a mid-sequence failure.
 
@@ -333,11 +346,18 @@ class UnifiedDelivery:
         ``bot.send_message`` already parks ``chunks[idx]`` in its own row, so
         only trailing chunks ``unsent_from_failed[1:]`` are parked. During an
         active ``OutboundDLQ.redeliver()``, there is a single claimed row that
-        nested ``enqueue_outbound`` updates in place, so the full
-        ``unsent_from_failed`` (including ``chunks[idx]``) is passed so the
-        failed chunk is preserved alongside trailing chunks.
+        nested ``begin_outbound`` / ``enqueue_outbound`` updates in place:
+        - When ``original_text`` is provided (chunk 0 failed without partial
+          progress), the verbatim original text is restored rather than
+          re-joining split chunks.
+        - When ``preserve_inner_progress`` is True (an inner adapter already
+          partially delivered ``chunks[idx]`` and advanced the claimed row to
+          its unsent inner suffix), the inner remainder is combined with
+          trailing ``unsent_from_failed[1:]`` instead of re-queuing the
+          already-sent prefix.
+        - Otherwise the full ``unsent_from_failed`` is preserved.
         """
-        if not unsent_from_failed:
+        if not unsent_from_failed or (redelivery_only and len(unsent_from_failed) <= 1):
             return
         dlq = getattr(self.bot, "_outbound_dlq", None)
         if dlq is None:
@@ -358,19 +378,48 @@ class UnifiedDelivery:
                     caps_platform if isinstance(caps_platform, str) else ""
                 )
             active_fn = getattr(dlq, "_active_redelivery_id", None)
-            is_redelivering = (
-                hasattr(type(dlq), "_active_redelivery_id")
-                and callable(active_fn)
-                and active_fn(platform, str(channel_id), str(thread_id or "")) is not None
+            active_entry_id = (
+                active_fn(platform, str(channel_id), str(thread_id or ""))
+                if hasattr(type(dlq), "_active_redelivery_id") and callable(active_fn)
+                else None
             )
-            to_park = unsent_from_failed if is_redelivering else unsent_from_failed[1:]
-            if not to_park:
+            is_redelivering = active_entry_id is not None
+            if redelivery_only and not is_redelivering:
                 return
-            extra = {"thread_id": str(thread_id)} if thread_id else {}
+            if is_redelivering:
+                if preserve_inner_progress:
+                    trailing = unsent_from_failed[1:]
+                    text_fn = getattr(dlq, "_active_redelivery_text", None)
+                    inner_remainder = (
+                        text_fn(active_entry_id)
+                        if hasattr(type(dlq), "_active_redelivery_text") and callable(text_fn)
+                        else None
+                    )
+                    if inner_remainder is not None and inner_remainder != original_text:
+                        parts = [p for p in (inner_remainder, *trailing) if p]
+                    else:
+                        parts = list(trailing)
+                    if not parts:
+                        return
+                    reply_text = "\n".join(parts)
+                elif original_text is not None:
+                    reply_text = original_text
+                else:
+                    reply_text = "\n".join(unsent_from_failed)
+            else:
+                trailing = unsent_from_failed[1:]
+                if not trailing:
+                    return
+                reply_text = "\n".join(trailing)
+            extra = {}
+            if thread_id:
+                extra["thread_id"] = str(thread_id)
+            if reply_to:
+                extra["reply_to"] = str(reply_to)
             await enqueue(
                 platform=platform,
                 channel_id=str(channel_id),
-                reply_text="\n".join(to_park),
+                reply_text=reply_text,
                 error=f"{type(exc).__name__}: {exc}",
                 **extra,
             )
