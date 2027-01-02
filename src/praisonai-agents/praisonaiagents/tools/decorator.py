@@ -206,7 +206,7 @@ class FunctionTool(BaseTool):
         """
         try:
             sig = inspect.signature(func)
-            hints = resolve_type_hints(func) if hasattr(func, '__annotations__') else {}
+            hints = resolve_type_hints(func)
         except (ValueError, NameError, Exception) as e:
             # Handle built-ins, forward references, and other signature/type issues
             logger.debug(f"Could not generate schema for {func.__name__}: {e}")
@@ -488,7 +488,7 @@ def _schema_from_function(func: Callable) -> Dict[str, Any]:
     
     try:
         sig = inspect.signature(func)
-        hints = resolve_type_hints(func) if hasattr(func, '__annotations__') else {}
+        hints = resolve_type_hints(func)
     except (ValueError, NameError, Exception) as e:
         # Handle built-ins, forward references, and other signature/type issues
         logger.debug(f"Could not generate schema for {name}: {e}")

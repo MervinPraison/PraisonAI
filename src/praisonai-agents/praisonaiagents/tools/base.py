@@ -266,7 +266,7 @@ class BaseTool(ABC):
         """Generate JSON Schema from run() method signature."""
         try:
             sig = inspect.signature(self.run)
-            hints = resolve_type_hints(self.run) if hasattr(self.run, '__annotations__') else {}
+            hints = resolve_type_hints(self.run)
         except (ValueError, NameError, Exception) as e:
             # Handle built-ins, forward references, and other signature/type issues
             logger.debug(f"Could not generate schema for {self.name}: {e}")
