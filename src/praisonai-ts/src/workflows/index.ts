@@ -126,7 +126,7 @@ export interface StepExecutionConfig {
   /** Run asynchronously (non-blocking) */
   async?: boolean;
   /** Enable quality check after execution */
-  qualityCheck?: boolean | ((output: any) => boolean);
+  qualityCheck?: boolean | ((output: any) => boolean | Promise<boolean>);
   /** Rerun if quality check fails */
   rerun?: boolean;
   /** Maximum rerun attempts */
@@ -329,10 +329,11 @@ export class Task<TInput = any, TOutput = any> {
         // Quality check if configured
         if (this.executionConfig?.qualityCheck) {
           const isQualityOk = typeof this.executionConfig.qualityCheck === 'function'
-            ? this.executionConfig.qualityCheck(output)
+            ? await this.executionConfig.qualityCheck(output)
             : true;
 
           if (!isQualityOk && this.executionConfig.rerun && attempts <= maxAttempts) {
+            throwIfCancelled(context.signal); // an async check may outlast the run
             noteRetry(context, attempts, 'the quality check did not pass');
             if (retryDelay > 0) await wait(retryDelay, context.signal);
             continue; // Rerun
