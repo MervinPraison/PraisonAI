@@ -443,14 +443,7 @@ class ScheduledAgentExecutor:
                 "Job configures both 'command' and 'backend'; exactly one "
                 "model-free action is allowed. Remove one and re-save."
             )
-            duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            result = JobResult(job=job, status="failed", error=err, duration=duration)
-            await asyncio.to_thread(self._audit_output, job, result)
-            await self._maybe_deliver_failure(job, result)
-            return result
+            return await self._fail(job, err, started)
         if command:
             return await self._execute_command(job, command, started)
 
@@ -491,7 +484,7 @@ class ScheduledAgentExecutor:
                 "Remove 'backend' so that an agent runs the job, or create it outside of a limited chat."
             )
             logger.warning("Skipping job '%s': %s", job.id, err)
-            return await self._fail_early(job, err, started)
+            return await self._fail(job, err, started)
         if backend_id:
             return await self._execute_backend(job, backend_id, message, started)
 
@@ -501,12 +494,12 @@ class ScheduledAgentExecutor:
         except Exception as e:
             logger.warning("Agent resolution failed for job '%s': %s", job.id, e)
             err = f"Agent resolution failed: {e}"
-            return await self._fail_early(job, err, started)
+            return await self._fail(job, err, started)
 
         if agent is None:
             err = f"No agent found for agent_id={agent_id!r}"
             logger.warning("Skipping job '%s': %s", job.id, err)
-            return await self._fail_early(job, err, started)
+            return await self._fail(job, err, started)
 
         # Model pin / drift guard: an unattended job created against one model
         # must not silently start running on whatever the default later becomes
@@ -519,18 +512,7 @@ class ScheduledAgentExecutor:
         drift, _restore_pin = self._check_model_drift(job, agent)
         if drift is not None:
             logger.warning("Job '%s' blocked by model drift: %s", job.id, drift)
-            duration = time.time() - started
-            self._runner.mark_run(
-                job, status="failed", error=drift, duration=duration,
-            )
-            if self._on_failure:
-                self._on_failure(job, drift)
-            failed = JobResult(
-                job=job, status="failed", error=drift, duration=duration,
-            )
-            await asyncio.to_thread(self._audit_output, job, failed)
-            await self._maybe_deliver_failure(job, failed)
-            return failed
+            return await self._fail(job, drift, started)
 
         # The pin above mutates the shared agent's ``llm`` for the duration of
         # this run only. From here every exit path — the pre-run gate skip, a
@@ -569,16 +551,30 @@ class ScheduledAgentExecutor:
         with recorded_turn() as turns:
             return answer_or_raise(turns, agent, await asyncio.to_thread(limited_chat))
 
-    async def _fail_early(self, job: "ScheduleJob", err: str, started: float) -> JobResult:
-        """Record, audit and announce a job that failed before it could run."""
+    async def _fail(
+        self, job: "ScheduleJob", err: str, started: float, *, held_until: Optional[float] = None,
+    ) -> JobResult:
+        """Record, audit and announce a failed run.
+
+        ``held_until`` is set when the provider's limit parked the job.
+        """
         duration = time.time() - started
         self._runner.mark_run(job, status="failed", error=err, duration=duration)
         if self._on_failure:
             self._on_failure(job, err)
         result = JobResult(job=job, status="failed", error=err, duration=duration)
         await asyncio.to_thread(self._audit_output, job, result)
-        await self._maybe_deliver_failure(job, result)
+        await self._report_failure(job, result, held_until)
         return result
+
+    async def _report_failure(
+        self, job: "ScheduleJob", result: JobResult, held_until: Optional[float],
+    ) -> None:
+        """Send the hold notice for a parked job that can still run, else the failure notice."""
+        if held_until is not None and self._runs_after(job, held_until):
+            await self._maybe_deliver_hold(job, result, held_until)
+        else:
+            await self._maybe_deliver_failure(job, result)
 
     def _skip_active_session(self, job: "ScheduleJob", started: float) -> Optional[JobResult]:
         if not self._session_is_idle(job):
@@ -650,63 +646,17 @@ class ScheduledAgentExecutor:
         # any context it produced is appended to the message before the turn.
         gate = self._resolve_condition(job)
         if gate is not None:
-            # Only pass ``state=`` to a gate that opts into it — a legacy
-            # stateless gate (``should_run(self, job)``) would raise TypeError.
-            pass_state = self._gate_accepts_state(gate)
-            try:
-                # Run off the event loop: the default gate shells out via
-                # subprocess.run(), which would otherwise block every other
-                # tick / delivery / health-check coroutine for the gate's
-                # timeout. Mirrors the agent.chat() offload below.
-                if pass_state:
-                    decision = await asyncio.to_thread(
-                        gate.should_run, job, state=prior_state,
-                    )
-                else:
-                    decision = await asyncio.to_thread(gate.should_run, job)
-            except Exception as e:  # pragma: no cover - defensive
-                logger.warning(
-                    "Pre-run gate raised for job '%s': %s; running anyway",
-                    job.id, e,
-                )
-                decision = None
-            # A user may have started a turn while the condition ran off-loop.
-            skipped = self._skip_active_session(job, started)
+            skipped, context, updates = await self._run_gate(job, gate, prior_state, started, "Job")
             if skipped is not None:
                 return skipped
-            if decision is not None and not getattr(decision, "run", True):
-                reason = getattr(decision, "reason", None) or "pre-run gate: nothing to do"
-                logger.info("Job '%s' skipped by pre-run gate: %s", job.id, reason)
-                # A monitor gate may carry a watermark forward even on a
-                # suppressed tick (e.g. ``no_change`` recording the last-seen
-                # hash). Persist it so the *next* tick sees the advance.
-                self._persist_job_state(
-                    job, prior_state, getattr(decision, "state_updates", None),
-                )
-                duration = time.time() - started
-                status = (
-                    "no_change"
-                    if getattr(decision, "no_change", False)
-                    else "skipped"
-                )
-                self._runner.mark_run(
-                    job, status=status, error=reason, duration=duration,
-                )
-                return JobResult(
-                    job=job, status=status, error=reason, duration=duration,
-                )
-            if decision is not None:
-                context = getattr(decision, "context", None)
-                if context:
-                    message = f"{message}\n\n{context}"
-                # Fold any gate watermark into the state visible to this run
-                # (so the notepad reflects the latest cursor) AND queue it for
-                # persistence after the run — a go-path gate watermark must land
-                # too, not only a skip-path one.
-                updates = getattr(decision, "state_updates", None)
-                if isinstance(updates, dict) and updates:
-                    prior_state = {**prior_state, **updates}
-                    pending_updates.update(updates)
+            if context:
+                message = f"{message}\n\n{context}"
+            # Fold any gate watermark into the state visible to this run (so
+            # the notepad reflects the latest cursor) AND queue it for
+            # persistence after the run — a go-path gate watermark must land
+            # too, not only a skip-path one.
+            prior_state = {**prior_state, **updates}
+            pending_updates.update(updates)
 
         # Give the model turn memory of the last run by injecting a compact,
         # clearly-delimited notepad. No-op when there is no prior state.
@@ -728,18 +678,7 @@ class ScheduledAgentExecutor:
                 logger.warning(
                     "Job '%s' blocked by run policy: %s", job.id, scan.reason,
                 )
-                duration = time.time() - started
-                self._runner.mark_run(
-                    job, status="failed", error=err, duration=duration,
-                )
-                if self._on_failure:
-                    self._on_failure(job, err)
-                result = JobResult(
-                    job=job, status="failed", error=err, duration=duration,
-                )
-                await asyncio.to_thread(self._audit_output, job, result)
-                await self._maybe_deliver_failure(job, result)
-                return result
+                return await self._fail(job, err, started)
 
         # Execute via agent.chat() in a thread (sync-safe)
         # Wire session_target: "main" preserves context, "isolated" is fresh
@@ -831,25 +770,12 @@ class ScheduledAgentExecutor:
             result_str = "" if result is None else str(result)
         except Exception as e:
             logger.warning("Job '%s' execution failed: %s", job.id, e)
-            err = str(e)
-            duration = time.time() - started
             # Provider-quota hold: a 429 / quota failure parks the job past the
             # provider's own reset window so it stops re-firing and re-failing
-            # every tick against a benched provider. ``e`` (not ``err``) is
-            # passed so the classifier can read the response headers.
+            # every tick against a benched provider. The classifier gets ``e``
+            # itself so that it can read the response headers.
             held_until = self._maybe_hold_on_rate_limit(job, e)
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            failed = JobResult(
-                job=job, status="failed", error=err, duration=duration,
-            )
-            await asyncio.to_thread(self._audit_output, job, failed)
-            if held_until is not None and self._runs_after(job, held_until):
-                await self._maybe_deliver_hold(job, failed, held_until)
-            else:
-                await self._maybe_deliver_failure(job, failed)
-            return failed
+            return await self._fail(job, str(e), started, held_until=held_until)
         finally:
             if _restore_tools is not None:
                 _restore_tools()
@@ -899,33 +825,12 @@ class ScheduledAgentExecutor:
         # Deliver to channel bot if delivery target exists
         delivered = False
         delivery_error: Optional[str] = None
-        delivery = self._concrete(getattr(job, "delivery", None), job)
         if silent:
             logger.info(
                 "Job '%s' has nothing to say; delivery suppressed", job.id,
             )
-        elif delivery and self._can_deliver(delivery):
-            try:
-                delivered = await self._dispatch_delivery(delivery, result_str, job=job)
-                if delivered:
-                    logger.info(
-                        "Delivered job '%s' result to %s:%s",
-                        job.id, delivery.channel, delivery.channel_id,
-                    )
-                else:
-                    delivery_error = (
-                        f"delivery to {delivery.preview()} did not complete"
-                    )
-                    logger.warning(
-                        "Delivery did not complete for job '%s' to %s:%s",
-                        job.id, delivery.channel, delivery.channel_id,
-                    )
-            except Exception as e:
-                delivery_error = str(e)
-                logger.warning(
-                    "Delivery failed for job '%s' to %s:%s: %s",
-                    job.id, delivery.channel, delivery.channel_id, e,
-                )
+        else:
+            delivered, delivery_error = await self._deliver_text(job, result_str, "job")
 
         # Log history with execution results.  last_status is the *execution*
         # status (succeeded) recorded separately from any delivery error, so a
@@ -968,56 +873,21 @@ class ScheduledAgentExecutor:
         # they honour the same cheap go/no-go gate as native-agent jobs. On
         # "nothing to do" the tick is recorded ``skipped`` with no subprocess
         # spawned; gate context is appended to the prompt like the agent path.
-        pending_state_updates = None
+        pending_state_updates: Dict[str, Any] = {}
         gate = self._resolve_condition(job)
         if gate is not None:
-            # State-aware like the native-agent path: a monitor gate's cursor /
-            # watermark must be loaded, passed when the gate supports it, and
-            # persisted on the skip path; go-path updates are held back until
-            # the backend turn succeeds (see below).
+            # State-aware like the native-agent path. Go-path updates are held
+            # back until the backend turn succeeds (see below): saving them here
+            # would advance the cursor past unprocessed work when the run is
+            # later blocked by policy, fails to resolve, times out, or errors.
             prior_state = self._get_job_state(job)
-            try:
-                if self._gate_accepts_state(gate):
-                    decision = await asyncio.to_thread(
-                        gate.should_run, job, state=prior_state,
-                    )
-                else:
-                    decision = await asyncio.to_thread(gate.should_run, job)
-            except Exception as e:  # pragma: no cover - defensive
-                logger.warning(
-                    "Pre-run gate raised for backend job '%s': %s; running anyway",
-                    job.id, e,
-                )
-                decision = None
-            # A user may have started a turn while the condition ran off-loop.
-            skipped = self._skip_active_session(job, started)
+            skipped, context, pending_state_updates = await self._run_gate(
+                job, gate, prior_state, started, "Backend job",
+            )
             if skipped is not None:
                 return skipped
-            if decision is not None and not getattr(decision, "run", True):
-                reason = getattr(decision, "reason", None) or "pre-run gate: nothing to do"
-                logger.info("Backend job '%s' skipped by pre-run gate: %s", job.id, reason)
-                self._persist_job_state(
-                    job, prior_state, getattr(decision, "state_updates", None),
-                )
-                duration = time.time() - started
-                status = (
-                    "no_change"
-                    if getattr(decision, "no_change", False)
-                    else "skipped"
-                )
-                self._runner.mark_run(job, status=status, error=reason, duration=duration)
-                return JobResult(job=job, status=status, error=reason, duration=duration)
-            if decision is not None:
-                context = getattr(decision, "context", None)
-                if context:
-                    message = f"{message}\n\n{context}"
-                # Defer go-path watermark persistence until the backend turn
-                # actually succeeds — persisting here would advance the cursor
-                # past unprocessed work when the run is later blocked by
-                # policy, fails to resolve, times out, or errors.
-                updates = getattr(decision, "state_updates", None)
-                if isinstance(updates, dict) and updates:
-                    pending_state_updates = updates
+            if context:
+                message = f"{message}\n\n{context}"
 
         # Run-scoped policy: the message is the untrusted portion of a backend
         # turn (there is no in-process agent whose skills could load content),
@@ -1029,14 +899,7 @@ class ScheduledAgentExecutor:
                 logger.warning(
                     "Backend job '%s' blocked by run policy: %s", job.id, scan.reason,
                 )
-                duration = time.time() - started
-                self._runner.mark_run(job, status="failed", error=err, duration=duration)
-                if self._on_failure:
-                    self._on_failure(job, err)
-                result = JobResult(job=job, status="failed", error=err, duration=duration)
-                await asyncio.to_thread(self._audit_output, job, result)
-                await self._maybe_deliver_failure(job, result)
-                return result
+                return await self._fail(job, err, started)
 
         try:
             from praisonai_bot._code_bridge import import_code_module
@@ -1050,14 +913,7 @@ class ScheduledAgentExecutor:
                 "(pip install praisonai-code)."
             )
             logger.warning("Job '%s' %s", job.id, err)
-            duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            result = JobResult(job=job, status="failed", error=err, duration=duration)
-            await asyncio.to_thread(self._audit_output, job, result)
-            await self._maybe_deliver_failure(job, result)
-            return result
+            return await self._fail(job, err, started)
 
         try:
             from praisonaiagents.cli_backend.protocols import CliSessionBinding
@@ -1089,25 +945,11 @@ class ScheduledAgentExecutor:
         except asyncio.TimeoutError:
             err = f"backend turn timed out after {timeout_s + 30.0:.0f}s"
             logger.warning("Job '%s' %s", job.id, err)
-            duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            result = JobResult(job=job, status="failed", error=err, duration=duration)
-            await asyncio.to_thread(self._audit_output, job, result)
-            await self._maybe_deliver_failure(job, result)
-            return result
+            return await self._fail(job, err, started)
         except Exception as e:
             err = f"backend turn failed to launch: {e}"
             logger.warning("Job '%s' %s", job.id, err)
-            duration = time.time() - started
-            self._runner.mark_run(job, status="failed", error=err, duration=duration)
-            if self._on_failure:
-                self._on_failure(job, err)
-            result = JobResult(job=job, status="failed", error=err, duration=duration)
-            await asyncio.to_thread(self._audit_output, job, result)
-            await self._maybe_deliver_failure(job, result)
-            return result
+            return await self._fail(job, err, started)
 
         duration = time.time() - started
         error = getattr(result_obj, "error", None)
@@ -1128,27 +970,10 @@ class ScheduledAgentExecutor:
 
         delivered = False
         delivery_error: Optional[str] = None
-        delivery = self._concrete(getattr(job, "delivery", None), job)
-        if succeeded and text and not silent and delivery and self._can_deliver(delivery):
-            try:
-                delivered = await self._dispatch_delivery(delivery, text, authored_by="external", job=job)
-                if delivered:
-                    logger.info(
-                        "Delivered backend job '%s' output to %s:%s",
-                        job.id, delivery.channel, delivery.channel_id,
-                    )
-                else:
-                    delivery_error = (
-                        f"delivery to {delivery.preview()} did not complete"
-                    )
-                    logger.warning(
-                        "Delivery did not complete for backend job '%s'", job.id,
-                    )
-            except Exception as e:
-                delivery_error = str(e)
-                logger.warning(
-                    "Delivery failed for backend job '%s': %s", job.id, e,
-                )
+        if succeeded and text and not silent:
+            delivered, delivery_error = await self._deliver_text(
+                job, text, "backend job", authored_by="external",
+            )
 
         if succeeded and pending_state_updates:
             self._persist_job_state(job, prior_state, pending_state_updates)
@@ -1187,10 +1012,7 @@ class ScheduledAgentExecutor:
         )
         await asyncio.to_thread(self._audit_output, job, result)
         if not succeeded:
-            if held_until is not None and self._runs_after(job, held_until):
-                await self._maybe_deliver_hold(job, result, held_until)
-            else:
-                await self._maybe_deliver_failure(job, result)
+            await self._report_failure(job, result, held_until)
         return result
 
     async def _execute_command(
@@ -1223,7 +1045,7 @@ class ScheduledAgentExecutor:
         except Exception as e:  # pragma: no cover - defensive
             err = f"command failed to launch: {e}"
             logger.warning("Job '%s' %s", job.id, err)
-            return await self._fail_early(job, err, started)
+            return await self._fail(job, err, started)
 
         duration = time.time() - started
         succeeded = code == 0
@@ -1232,27 +1054,10 @@ class ScheduledAgentExecutor:
         # Deliver verbatim through the existing DeliveryTarget path, unchanged.
         delivered = False
         delivery_error: Optional[str] = None
-        delivery = self._concrete(getattr(job, "delivery", None), job)
-        if text and delivery and self._can_deliver(delivery):
-            try:
-                delivered = await self._dispatch_delivery(delivery, text, authored_by="external", job=job)
-                if delivered:
-                    logger.info(
-                        "Delivered command job '%s' output to %s:%s",
-                        job.id, delivery.channel, delivery.channel_id,
-                    )
-                else:
-                    delivery_error = (
-                        f"delivery to {delivery.preview()} did not complete"
-                    )
-                    logger.warning(
-                        "Delivery did not complete for command job '%s'", job.id,
-                    )
-            except Exception as e:
-                delivery_error = str(e)
-                logger.warning(
-                    "Delivery failed for command job '%s': %s", job.id, e,
-                )
+        if text:
+            delivered, delivery_error = await self._deliver_text(
+                job, text, "command job", authored_by="external",
+            )
 
         status = "succeeded" if succeeded else "failed"
         self._runner.mark_run(
@@ -1402,6 +1207,54 @@ class ScheduledAgentExecutor:
             return None
         from .condition_gate import ShellConditionGate
         return ShellConditionGate()
+
+    async def _run_gate(
+        self, job: "ScheduleJob", gate: Any, state: Dict[str, Any], started: float, label: str,
+    ) -> Tuple[Optional[JobResult], Optional[str], Dict[str, Any]]:
+        """Run the pre-run check: (result when skipped, extra context, state updates).
+
+        A check that raises does not stop the run. A skipped run saves its
+        updates here; the caller saves those of a run that goes ahead.
+        ``label`` names the kind of job in the log.
+        """
+        # Only pass ``state=`` to a gate that opts into it — a legacy
+        # stateless gate (``should_run(self, job)``) would raise TypeError.
+        pass_state = self._gate_accepts_state(gate)
+        try:
+            # Run off the event loop: the default gate shells out via
+            # subprocess.run(), which would otherwise block every other
+            # tick / delivery / health-check coroutine for the gate's
+            # timeout. Mirrors the agent.chat() offload.
+            if pass_state:
+                decision = await asyncio.to_thread(gate.should_run, job, state=state)
+            else:
+                decision = await asyncio.to_thread(gate.should_run, job)
+        except Exception as e:  # pragma: no cover - defensive
+            logger.warning(
+                "Pre-run gate raised for %s '%s': %s; running anyway",
+                label.lower(), job.id, e,
+            )
+            decision = None
+        # A user may have started a turn while the condition ran off-loop.
+        skipped = self._skip_active_session(job, started)
+        if skipped is not None:
+            return skipped, None, {}
+        if decision is None:
+            return None, None, {}
+        if not getattr(decision, "run", True):
+            reason = getattr(decision, "reason", None) or "pre-run gate: nothing to do"
+            logger.info("%s '%s' skipped by pre-run gate: %s", label, job.id, reason)
+            # A monitor gate may carry a watermark forward even on a
+            # suppressed tick (e.g. ``no_change`` recording the last-seen
+            # hash). Persist it so the *next* tick sees the advance.
+            self._persist_job_state(job, state, getattr(decision, "state_updates", None))
+            duration = time.time() - started
+            status = "no_change" if getattr(decision, "no_change", False) else "skipped"
+            self._runner.mark_run(job, status=status, error=reason, duration=duration)
+            result = JobResult(job=job, status=status, error=reason, duration=duration)
+            return result, None, {}
+        updates = getattr(decision, "state_updates", None)
+        return None, getattr(decision, "context", None), updates if isinstance(updates, dict) else {}
 
     @staticmethod
     def _gate_accepts_state(gate: Any) -> bool:
@@ -2018,6 +1871,37 @@ class ScheduledAgentExecutor:
                 f"{type(e).__name__}: {e} (the result is kept and will be sent on a later run)"
             ) from e
         return result is not False
+
+    async def _deliver_text(
+        self, job: "ScheduleJob", text: str, label: str, **options: Any,
+    ) -> Tuple[bool, Optional[str]]:
+        """Send *text* to the job's target: (delivered, delivery error).
+
+        ``label`` names the kind of job in the log; ``options`` go to
+        :meth:`_dispatch_delivery`.
+        """
+        delivery = self._concrete(getattr(job, "delivery", None), job)
+        if not delivery or not self._can_deliver(delivery):
+            return False, None
+        try:
+            delivered = await self._dispatch_delivery(delivery, text, job=job, **options)
+        except Exception as e:
+            logger.warning(
+                "Delivery failed for %s '%s' to %s:%s: %s",
+                label, job.id, delivery.channel, delivery.channel_id, e,
+            )
+            return False, str(e)
+        if delivered:
+            logger.info(
+                "Delivered %s '%s' output to %s:%s",
+                label, job.id, delivery.channel, delivery.channel_id,
+            )
+            return delivered, None
+        logger.warning(
+            "Delivery did not complete for %s '%s' to %s:%s",
+            label, job.id, delivery.channel, delivery.channel_id,
+        )
+        return delivered, f"delivery to {delivery.preview()} did not complete"
 
     def _incident_tracker(self) -> Optional[Any]:
         """Lazily build the shared core incident brain from the run policy.
