@@ -729,25 +729,12 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
             params = dict(self._llm_init_params)
             model_name = params.get("model")
             if isinstance(model_name, str) and "/" in model_name:
-                from ..llm.provider_registry import (
-                    adapt_registered_provider,
-                    resolve_llm_provider,
-                )
-                _internal_keys = (
-                    "model", "failover_manager", "metrics", "max_iter",
-                    "web_search", "web_fetch", "prompt_caching", "claude_memory",
-                )
-                provider_config = {
-                    k: v for k, v in params.items()
-                    if k not in _internal_keys and v is not None
-                } or None
-                registered = resolve_llm_provider(model_name, provider_config)
-                if registered is not None:
-                    adapted = adapt_registered_provider(registered, model_name)
-                    if adapted is not None:
-                        self._llm_instance = adapted
-                        self._wire_deferred_history_callback()
-                        return self._llm_instance
+                from ..llm.provider_registry import resolve_adapted_llm_provider
+                adapted = resolve_adapted_llm_provider(model_name, params)
+                if adapted is not None:
+                    self._llm_instance = adapted
+                    self._wire_deferred_history_callback()
+                    return self._llm_instance
             try:
                 from ..llm.llm import LLM
                 # The manager stays off _llm_init_params: _fallback_llm_for()

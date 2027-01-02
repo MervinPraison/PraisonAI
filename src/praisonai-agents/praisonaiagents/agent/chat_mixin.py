@@ -3478,7 +3478,6 @@ class ChatMixin:
         """
         if not isinstance(model, str):
             return model
-        from ..llm.llm import LLM
         params = dict(params or getattr(self, '_llm_init_params', None) or {})
         primary = str(params.get('model') or self.llm or '')
         # Bare names (no "provider/" prefix) share the configured server.
@@ -3487,6 +3486,12 @@ class ChatMixin:
             for key in ('base_url', 'api_key', 'auth'):
                 params.pop(key, None)
         params['model'] = model
+        if '/' in model:
+            from ..llm.provider_registry import resolve_adapted_llm_provider
+            adapted = resolve_adapted_llm_provider(model, params)
+            if adapted is not None:
+                return adapted
+        from ..llm.llm import LLM
         return LLM(**params)
 
     def _classify_custom_llm_fallback(self, error, failed_model, fallback_index):

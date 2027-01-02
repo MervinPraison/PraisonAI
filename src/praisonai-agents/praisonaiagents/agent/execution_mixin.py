@@ -1338,18 +1338,30 @@ Write the complete compiled report:"""
                 self._unified_dispatcher = None
 
             # Recreate the LLM instance with the new model
-            try:
-                from ..llm.llm import LLM
-                self._llm_instance = LLM(
-                    model=new_model,
-                    base_url=self._openai_base_url,
-                    api_key=self._openai_api_key,
+            adapted = None
+            if isinstance(new_model, str) and "/" in new_model:
+                from ..llm.provider_registry import resolve_adapted_llm_provider
+                adapted = resolve_adapted_llm_provider(
+                    new_model,
+                    {"base_url": self._openai_base_url, "api_key": self._openai_api_key},
                 )
+            if adapted is not None:
+                self._llm_instance = adapted
                 self._using_custom_llm = True
                 self._wire_deferred_history_callback()
-            except ImportError:
-                # If LLM class not available, just update the model string
-                pass
+            else:
+                try:
+                    from ..llm.llm import LLM
+                    self._llm_instance = LLM(
+                        model=new_model,
+                        base_url=self._openai_base_url,
+                        api_key=self._openai_api_key,
+                    )
+                    self._using_custom_llm = True
+                    self._wire_deferred_history_callback()
+                except ImportError:
+                    # If LLM class not available, just update the model string
+                    pass
 
     @overload
     def start(self, prompt: Optional[str] = None, *, stream: Literal[True], **kwargs: Any) -> Generator[str, None, None]: ...
