@@ -54,4 +54,28 @@ describe('forkAgent and memory', () => {
     });
     expect(() => forkAgent(template)).toThrow(/factory function/i);
   });
+
+  it('rejects an SDK agent with an own streamEvents override or own chat getter', () => {
+    class StreamEventsAgent extends Agent {
+      override streamEvents: any = async function* () { yield { type: 'done' }; };
+    }
+    const withStreamEvents = new StreamEventsAgent({
+      name: 'SE', instructions: 'sys', llm: 'gpt-4o-mini', apiKey: 'k', baseURL: server.url, verbose: false, stream: false,
+    });
+    expect(() => forkAgent(withStreamEvents)).toThrow(/streamEvents.*factory function/i);
+
+    const withGetter = agent(false);
+    Object.defineProperty(withGetter, 'chat', {
+      get: () => async () => 'hijacked',
+      configurable: true,
+    });
+    expect(() => forkAgent(withGetter)).toThrow(/chat.*factory function/i);
+  });
+
+  it('allows non-SDK plain objects with an own chat method', async () => {
+    const custom = { name: 'custom', chat: async (prompt: string) => `echo:${prompt}` };
+    const copy = forkAgent(custom);
+    expect(copy.name).toBe('custom');
+    await expect(copy.chat('hi')).resolves.toBe('echo:hi');
+  });
 });
