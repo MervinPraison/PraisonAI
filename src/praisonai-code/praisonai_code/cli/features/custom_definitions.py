@@ -65,6 +65,9 @@ MODE_RULES: Dict[str, Dict[str, str]] = {
         "read:*": "allow",
         "edit:*": "deny",
         "write:*": "deny",
+        "delete:*": "deny",
+        "move:*": "deny",
+        "copy:*": "deny",
         "bash:*": "deny",
         "execute:*": "deny",
     },
@@ -73,6 +76,9 @@ MODE_RULES: Dict[str, Dict[str, str]] = {
         "read:*": "allow",
         "edit:*": "deny",
         "write:*": "deny",
+        "delete:*": "deny",
+        "move:*": "deny",
+        "copy:*": "deny",
         "bash:*": "deny",
         "execute:*": "deny",
     },
@@ -81,6 +87,9 @@ MODE_RULES: Dict[str, Dict[str, str]] = {
         "read:*": "allow",
         "edit:*": "deny",
         "write:*": "deny",
+        "delete:*": "deny",
+        "move:*": "deny",
+        "copy:*": "deny",
         "bash:*": "ask",
         "execute:*": "deny",
     },
@@ -180,6 +189,28 @@ def _permission_block(data: Dict[str, Any]) -> Any:
     return data.get("permission")
 
 
+def _rules_by_name(rules: Dict[str, str]) -> Dict[str, str]:
+    """Rules for the tools that change files or run code but have no path or command to match.
+
+    Each follows the rule for all of its kind in *rules*, such as ``execute:*``.
+    """
+    try:
+        from praisonaiagents.approval.registry import DEFAULT_DANGEROUS_TOOLS
+        from praisonaiagents.approval.utils import FILE_EDIT_TOOLS, target_prefixes
+    except ImportError:  # an older core has no such lists
+        return {}
+    critical = {name for name, risk in DEFAULT_DANGEROUS_TOOLS.items() if risk == "critical"}
+    named = {}
+    # The files of a patch are checked by the edit, write and delete rules.
+    for name in sorted((FILE_EDIT_TOOLS | critical) - {"apply_patch"}):
+        kinds = ("edit", "write") if name in FILE_EDIT_TOOLS else (
+            ("bash",) if name.endswith("execute_command") else ("execute",))
+        actions = {rules.get(f"{kind}:*") for kind in kinds}
+        if not target_prefixes(name) and "allow" not in actions:
+            named[f"tool:{name}"] = "ask" if "ask" in actions else "deny"
+    return named
+
+
 def resolve_permission_config(
     permission: Optional[Dict[str, Any]] = None,
     mode: Optional[str] = None,
@@ -192,7 +223,8 @@ def resolve_permission_config(
     (``{"shell": {"git *": "ask", "*": "deny"}}``). Bare capability keys
     (e.g. ``read``) are normalised to glob patterns (``read:*``).
 
-    Precedence: explicit ``permission`` rules override ``mode`` defaults.
+    Precedence: explicit ``permission`` rules override ``mode`` defaults. The
+    first match decides, so they stand before the rule of the mode for their kind.
 
     Returns:
         A flat dict suitable for ``ApprovalConfig(permissions=...)``, or
@@ -205,6 +237,7 @@ def resolve_permission_config(
             an unrestricted agent.
     """
     config: Dict[str, str] = {}
+    mode_rules: Dict[str, str] = {}
 
     if mode:
         mode_key = str(mode).strip().lower()
@@ -213,7 +246,7 @@ def resolve_permission_config(
                 f"Unknown agent permission mode: {mode!r}. "
                 f"Valid modes: {sorted(MODE_RULES)}"
             )
-        config.update(MODE_RULES[mode_key])
+        mode_rules = MODE_RULES[mode_key]
 
     if permission:
         for capability, value in permission.items():
@@ -238,6 +271,17 @@ def resolve_permission_config(
                 # Flat capability → action. Normalise bare capability to glob.
                 pattern = capability if ":" in capability else f"{capability}:*"
                 config[pattern] = action
+
+    if mode_rules:
+        own, config = config, {}
+        for pattern, action in mode_rules.items():
+            config.update((p, a) for p, a in own.items() if p.startswith(pattern[:-1]))
+            config.setdefault(pattern, action)
+        for pattern, action in _rules_by_name({**mode_rules, **own}).items():
+            name = pattern[len("tool:"):]
+            if not {pattern, f"{pattern}:*", f"{name}:*"} & own.keys():  # its own rule in the block
+                config[pattern] = action
+        config.update(own)
 
     return config if config else None
 

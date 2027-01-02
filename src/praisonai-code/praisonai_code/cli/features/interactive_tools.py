@@ -93,6 +93,34 @@ TOOL_GROUPS["interactive"] = (
 )
 
 
+# Interactive tools that only read, next to the lists of the core. A new tool
+# stays out of a read-only agent until it is named here.
+_READ_ONLY_TOOLS = frozenset(
+    TOOL_GROUPS["lsp"] + TOOL_GROUPS["search"] + TOOL_GROUPS["clarify"]
+    + ["read_file", "list_files", "internet_search", "web_crawl"]
+)
+
+
+def read_only_tools(tools: Optional[list]) -> list:
+    """Return the entries of *tools* that a read-only agent may use.
+
+    An MCP tool counts by the hints of its server, not by its name: it stays
+    when it declares ``readOnlyHint`` and not ``destructiveHint``.
+    """
+    from praisonaiagents.planning import READ_ONLY_TOOLS, RESEARCH_TOOLS
+
+    known = _READ_ONLY_TOOLS.union(READ_ONLY_TOOLS, RESEARCH_TOOLS)
+
+    def only_reads(tool) -> bool:
+        if hasattr(tool, "annotations"):  # every listed MCP tool has it, None without hints
+            hints = tool.annotations
+            get = hints.get if isinstance(hints, dict) else lambda key: getattr(hints, key, None)
+            return get("readOnlyHint") is True and get("destructiveHint") is not True
+        return (getattr(tool, "name", None) or getattr(tool, "__name__", None)) in known
+
+    return [tool for tool in tools or [] if only_reads(tool)]
+
+
 @dataclass
 class ToolConfig:
     """Configuration for tool loading."""
