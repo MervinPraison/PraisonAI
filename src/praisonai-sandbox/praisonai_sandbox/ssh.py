@@ -14,6 +14,7 @@ import re
 import shlex
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any, Dict, List, Optional, Union
 
 from praisonaiagents.sandbox import (
@@ -151,6 +152,42 @@ class SSHSandbox:
         self._is_running = False
         logger.info(f"SSH sandbox disconnected from {self.host}")
     
+    async def _collect(
+        self,
+        run: Callable[[], Awaitable[Any]],
+        metadata: Dict[str, Any],
+        execution_id: Optional[str] = None,
+        timeout_error: Optional[str] = None,
+    ) -> SandboxResult:
+        """Await *run* and turn its answer, a time limit or an error into a SandboxResult.
+
+        ``timeout_error`` is the text reported for a time limit instead of the
+        one the exception carries.
+        """
+        started_at = time.time()
+        fields: Dict[str, Any]
+        try:
+            result = await run()
+            fields = {
+                "status": SandboxStatus.COMPLETED if result.exit_status == 0 else SandboxStatus.FAILED,
+                "exit_code": result.exit_status,
+                "stdout": result.stdout,
+                "stderr": result.stderr,
+            }
+        except _CommandTimeoutError as e:
+            fields = {"status": SandboxStatus.TIMEOUT, "error": timeout_error or str(e)}
+        except Exception as e:
+            fields = {"status": SandboxStatus.FAILED, "error": str(e)}
+        completed_at = time.time()
+        return SandboxResult(
+            execution_id=execution_id or str(uuid.uuid4()),
+            started_at=started_at,
+            completed_at=completed_at,
+            duration_seconds=completed_at - started_at,
+            metadata={"host": self.host, **metadata},
+            **fields,
+        )
+
     async def execute(
         self,
         code: str,
@@ -175,12 +212,11 @@ class SSHSandbox:
             await self.start()
         
         execution_id = str(uuid.uuid4())
-        started_at = time.time()
         
         # Create temporary file for code
         remote_file = f"{self.working_dir}/exec_{execution_id}.{self._get_file_extension(language)}"
         
-        try:
+        async def run() -> Any:
             # Write code to remote file
             await self.write_file(remote_file, code)
             
@@ -188,46 +224,15 @@ class SSHSandbox:
             command = self._build_command(language, remote_file, limits, env)
             
             # Execute command
-            result = await self._run_command_with_limits(
+            return await self._run_command_with_limits(
                 command, 
                 limits, 
                 working_dir or self.working_dir
             )
-            
-            completed_at = time.time()
-            duration = completed_at - started_at
-            
-            return SandboxResult(
-                execution_id=execution_id,
-                status=SandboxStatus.COMPLETED if result.exit_status == 0 else SandboxStatus.FAILED,
-                exit_code=result.exit_status,
-                stdout=result.stdout,
-                stderr=result.stderr,
-                duration_seconds=duration,
-                started_at=started_at,
-                completed_at=completed_at,
-                metadata={"host": self.host, "language": language}
-            )
-            
-        except _CommandTimeoutError:
-            return SandboxResult(
-                execution_id=execution_id,
-                status=SandboxStatus.TIMEOUT,
-                error="Execution timed out",
-                started_at=started_at,
-                completed_at=time.time(),
-                duration_seconds=time.time() - started_at,
-                metadata={"host": self.host, "language": language}
-            )
-        except Exception as e:
-            return SandboxResult(
-                execution_id=execution_id,
-                status=SandboxStatus.FAILED,
-                error=str(e),
-                started_at=started_at,
-                completed_at=time.time(),
-                duration_seconds=time.time() - started_at,
-                metadata={"host": self.host, "language": language}
+        
+        try:
+            return await self._collect(
+                run, {"language": language}, execution_id, timeout_error="Execution timed out"
             )
         finally:
             # Always cleanup temp file, never mask the real result/error with cleanup failure
@@ -247,10 +252,7 @@ class SSHSandbox:
         if not self._is_running:
             await self.start()
         
-        execution_id = str(uuid.uuid4())
-        started_at = time.time()
-        
-        try:
+        async def run() -> Any:
             # Build command
             command_parts = [shlex.quote(file_path)]
             if args:
@@ -258,43 +260,9 @@ class SSHSandbox:
             command = " ".join(command_parts)
             
             # Execute command
-            result = await self._run_command_with_limits(command, limits, self.working_dir, env)
-            
-            completed_at = time.time()
-            duration = completed_at - started_at
-            
-            return SandboxResult(
-                execution_id=execution_id,
-                status=SandboxStatus.COMPLETED if result.exit_status == 0 else SandboxStatus.FAILED,
-                exit_code=result.exit_status,
-                stdout=result.stdout,
-                stderr=result.stderr,
-                duration_seconds=duration,
-                started_at=started_at,
-                completed_at=completed_at,
-                metadata={"host": self.host, "file": file_path}
-            )
-            
-        except _CommandTimeoutError as e:
-            return SandboxResult(
-                execution_id=execution_id,
-                status=SandboxStatus.TIMEOUT,
-                error=str(e),
-                started_at=started_at,
-                completed_at=time.time(),
-                duration_seconds=time.time() - started_at,
-                metadata={"host": self.host, "file": file_path}
-            )
-        except Exception as e:
-            return SandboxResult(
-                execution_id=execution_id,
-                status=SandboxStatus.FAILED,
-                error=str(e),
-                started_at=started_at,
-                completed_at=time.time(),
-                duration_seconds=time.time() - started_at,
-                metadata={"host": self.host, "file": file_path}
-            )
+            return await self._run_command_with_limits(command, limits, self.working_dir, env)
+        
+        return await self._collect(run, {"file": file_path})
     
     async def run_command(
         self,
@@ -316,10 +284,7 @@ class SSHSandbox:
         if not self._is_running:
             await self.start()
         
-        execution_id = str(uuid.uuid4())
-        started_at = time.time()
-        
-        try:
+        async def run() -> Any:
             # Convert command to string safely based on shell parameter
             if isinstance(command, list):
                 if shell:
@@ -343,48 +308,14 @@ class SSHSandbox:
                     command_str = command
             
             # Execute command
-            result = await self._run_command_with_limits(
+            return await self._run_command_with_limits(
                 command_str, 
                 limits, 
                 working_dir or self.working_dir,
                 env,
             )
-            
-            completed_at = time.time()
-            duration = completed_at - started_at
-            
-            return SandboxResult(
-                execution_id=execution_id,
-                status=SandboxStatus.COMPLETED if result.exit_status == 0 else SandboxStatus.FAILED,
-                exit_code=result.exit_status,
-                stdout=result.stdout,
-                stderr=result.stderr,
-                duration_seconds=duration,
-                started_at=started_at,
-                completed_at=completed_at,
-                metadata={"host": self.host, "command": command}
-            )
-            
-        except _CommandTimeoutError as e:
-            return SandboxResult(
-                execution_id=execution_id,
-                status=SandboxStatus.TIMEOUT,
-                error=str(e),
-                started_at=started_at,
-                completed_at=time.time(),
-                duration_seconds=time.time() - started_at,
-                metadata={"host": self.host, "command": command}
-            )
-        except Exception as e:
-            return SandboxResult(
-                execution_id=execution_id,
-                status=SandboxStatus.FAILED,
-                error=str(e),
-                started_at=started_at,
-                completed_at=time.time(),
-                duration_seconds=time.time() - started_at,
-                metadata={"host": self.host, "command": command}
-            )
+        
+        return await self._collect(run, {"command": command})
     
     async def write_file(
         self,

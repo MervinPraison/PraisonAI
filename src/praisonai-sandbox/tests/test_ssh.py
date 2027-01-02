@@ -10,7 +10,7 @@ import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
-from praisonai_sandbox.ssh import SSHSandbox
+from praisonai_sandbox.ssh import SSHSandbox, _CommandTimeoutError
 from praisonaiagents.sandbox import SandboxStatus, ResourceLimits
 
 
@@ -661,3 +661,140 @@ async def test_shadowed_sh_and_env_in_path_do_not_hijack_wrappers(
         )
         assert res_no_env.status == SandboxStatus.COMPLETED
         assert res_no_env.stdout == custom_path
+
+
+# The three ways to run something build their result the same way (DUP-PKG-05).
+# The remote call is a mock, so these need no shell and no connection.
+METHODS = ["execute", "execute_file", "run_command"]
+
+
+@pytest.fixture
+def mocked_ssh(monkeypatch):
+    sandbox = SSHSandbox(host="test.example.com", working_dir="/w")
+    sandbox._is_running = True
+    sandbox._connection = AsyncMock()
+    monkeypatch.setattr(sandbox, "write_file", AsyncMock(return_value=True))
+    monkeypatch.setattr(sandbox, "_run_command_with_limits", AsyncMock(
+        return_value=SimpleNamespace(exit_status=0, stdout="out", stderr="err")))
+    return sandbox
+
+
+def _call(sandbox, method):
+    if method == "execute":
+        return sandbox.execute("print(1)"), {"language": "python"}
+    if method == "execute_file":
+        return sandbox.execute_file("/a b.sh"), {"file": "/a b.sh"}
+    return sandbox.run_command(["echo", "x y"]), {"command": ["echo", "x y"]}
+
+
+def _fields(result):
+    """Every field except the id and the times, which differ from run to run."""
+    assert result.execution_id
+    assert result.duration_seconds == pytest.approx(result.completed_at - result.started_at, abs=0.1)
+    data = result.to_dict()
+    for name in ("execution_id", "started_at", "completed_at", "duration_seconds"):
+        del data[name]
+    return data
+
+
+def _expected(metadata, **fields):
+    return {
+        "status": "failed", "exit_code": None, "stdout": "", "stderr": "", "error": None,
+        "metadata": {"host": "test.example.com", **metadata}, **fields,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("code, status", [(0, "completed"), (3, "failed")])
+async def test_result_of_an_exit_code(mocked_ssh, method, code, status):
+    mocked_ssh._run_command_with_limits.return_value.exit_status = code
+    call, metadata = _call(mocked_ssh, method)
+    assert _fields(await call) == _expected(
+        metadata, status=status, exit_code=code, stdout="out", stderr="err")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", METHODS)
+async def test_result_of_an_error(mocked_ssh, method):
+    mocked_ssh._run_command_with_limits.side_effect = RuntimeError("boom")
+    call, metadata = _call(mocked_ssh, method)
+    assert _fields(await call) == _expected(metadata, error="boom")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method, text", [
+    ("execute", "Execution timed out"),
+    ("execute_file", "Command timed out after 1s"),
+    ("run_command", "Command timed out after 1s"),
+])
+async def test_result_of_a_time_limit(mocked_ssh, method, text):
+    mocked_ssh._run_command_with_limits.side_effect = _CommandTimeoutError(
+        "Command timed out after 1s")
+    call, metadata = _call(mocked_ssh, method)
+    assert _fields(await call) == _expected(metadata, status="timeout", error=text)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError("boom"), _CommandTimeoutError("late")])
+async def test_execute_removes_its_file_after_a_failure(mocked_ssh, error):
+    mocked_ssh._run_command_with_limits.side_effect = error
+    result = await mocked_ssh.execute("print(1)")
+    remote_file = f"/w/exec_{result.execution_id}.py"
+    mocked_ssh.write_file.assert_awaited_once_with(remote_file, "print(1)")
+    mocked_ssh._connection.run.assert_awaited_once_with(f"rm -f {remote_file}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", [
+    lambda s: s.execute_file("/x.sh", args=[1]),
+    lambda s: s.run_command(["echo", 1]),
+    lambda s: s.run_command(["echo", 1], shell=True),
+    lambda s: s.execute("print(1)", env={"A B": "1"}),
+])
+async def test_a_command_that_cannot_be_built_is_a_failed_result(mocked_ssh, call):
+    result = await call(mocked_ssh)
+    assert (result.status, result.exit_code) == (SandboxStatus.FAILED, None)
+    assert result.error
+    mocked_ssh._run_command_with_limits.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command, shell, sent", [
+    (["echo", "a b", "$HOME"], True, "echo 'a b' '$HOME'"),
+    (["echo", "a b", "$HOME"], False, "echo 'a b' '$HOME'"),
+    ("echo $A && ls", True, "echo $A && ls"),
+    ("echo $A && ls", False, "echo '$A' '&&' ls"),
+    ("echo 'open", False, "'echo '\"'\"'open'"),
+])
+async def test_run_command_sends_this_command(mocked_ssh, command, shell, sent):
+    limits, env = ResourceLimits(timeout_seconds=7), {"A": "1"}
+    await mocked_ssh.run_command(command, limits=limits, env=env, shell=shell)
+    mocked_ssh._run_command_with_limits.assert_awaited_once_with(sent, limits, "/w", env)
+    mocked_ssh._run_command_with_limits.reset_mock()
+    await mocked_ssh.run_command(command, working_dir="/other", shell=shell)
+    mocked_ssh._run_command_with_limits.assert_awaited_once_with(sent, None, "/other", None)
+
+
+@pytest.mark.asyncio
+async def test_execute_file_and_execute_send_this_command(mocked_ssh):
+    limits, env = ResourceLimits(timeout_seconds=7), {"A": "1"}
+    await mocked_ssh.execute_file("/a b.sh", args=["x y"], limits=limits, env=env)
+    mocked_ssh._run_command_with_limits.assert_awaited_once_with(
+        "'/a b.sh' 'x y'", limits, "/w", env)
+    mocked_ssh._run_command_with_limits.reset_mock()
+    result = await mocked_ssh.execute("print(1)", limits=limits, env=env, working_dir="/other")
+    mocked_ssh._run_command_with_limits.assert_awaited_once_with(
+        mocked_ssh._build_command("python", f"/w/exec_{result.execution_id}.py", limits, env),
+        limits, "/other")
+
+
+@pytest.mark.asyncio
+async def test_all_three_methods_build_the_result_in_one_place(mocked_ssh, monkeypatch):
+    built = object()
+    collect = AsyncMock(return_value=built)
+    monkeypatch.setattr(mocked_ssh, "_collect", collect)
+    for method in METHODS:
+        call, _ = _call(mocked_ssh, method)
+        assert await call is built
+    assert collect.await_count == len(METHODS)
