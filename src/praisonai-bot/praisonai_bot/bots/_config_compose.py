@@ -129,7 +129,8 @@ def _commands(raw: Dict[str, Any]) -> List[Tuple[str, Any]]:
 
 #: A channel setting that names a server, except where the bot itself listens.
 _SERVER_KEY = re.compile(r"(url|uri|endpoint|server|host|api_base|api_root)$", re.I)
-_LISTENS = ("host", "bind_host", "webhook_host", "approval_http_host")
+_LISTENS = ("host", "bind_host", "webhook_host", "approval_http_host",
+            "sender_auth_server")  # the last one is only compared with a mail header
 _DEFAULTS = ("imap.gmail.com", "smtp.gmail.com")  # what the email channel uses without the setting
 #: The same as leaving the setting out: the channel reads this variable itself.
 _OWN_VARIABLE = {"imap_server": "${EMAIL_IMAP_SERVER}", "smtp_server": "${EMAIL_SMTP_SERVER}",

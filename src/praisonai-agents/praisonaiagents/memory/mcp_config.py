@@ -51,6 +51,7 @@ class MCPConfig:
     enabled: bool = True
     description: str = ""
     file_path: Optional[str] = None
+    cwd: Optional[str] = None
     
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -59,7 +60,8 @@ class MCPConfig:
             "args": self.args,
             "env": self.env,
             "enabled": self.enabled,
-            "description": self.description
+            "description": self.description,
+            **({"cwd": self.cwd} if self.cwd else {}),
         }
     
     @classmethod
@@ -71,7 +73,8 @@ class MCPConfig:
             env=data.get("env", {}),
             enabled=data.get("enabled", True),
             description=data.get("description", ""),
-            file_path=file_path
+            file_path=file_path,
+            cwd=data.get("cwd")
         )
     
     def to_mcp_instance(self):
@@ -97,7 +100,8 @@ class MCPConfig:
             return MCP(
                 command=self.command,
                 args=self.args,
-                env=resolved_env if resolved_env else None
+                env=resolved_env if resolved_env else None,
+                **({"cwd": self.cwd} if self.cwd else {}),
             )
         except ImportError:
             logger.warning("MCP tools not available")

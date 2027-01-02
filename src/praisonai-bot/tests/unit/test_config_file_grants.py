@@ -238,3 +238,10 @@ def test_an_unreadable_command_matches_no_entry(home, tmp_path):
     _write(home / "config.yaml", {"mcp": {"trusted_servers": [""]}})
     with pytest.raises(ValueError, match="mcp.trusted_servers"):
         load_config_to_run(_write(tmp_path / "project" / "bot.yaml", _mcp("run 'x")))
+
+
+def test_the_mail_header_server_is_not_an_address_the_bot_connects_to():
+    from praisonai_bot.bots._config_compose import _channel_addresses
+
+    raw = {"channels": {"email": {"sender_auth_server": "mx.google.com"}}}
+    assert _channel_addresses(raw) == []

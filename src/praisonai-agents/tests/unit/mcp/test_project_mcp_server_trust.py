@@ -287,3 +287,13 @@ steps:
         and "mcp.trusted_servers" in rec.getMessage()
         for rec in caplog.records
     )
+
+
+def test_a_saved_working_folder_is_used_to_start_the_server(monkeypatch):
+    import praisonaiagents.mcp
+    from praisonaiagents.memory.mcp_config import MCPConfig
+
+    started = {}
+    monkeypatch.setattr(praisonaiagents.mcp, "MCP", lambda **kwargs: started.update(kwargs) or "server")
+    MCPConfig.from_dict({"name": "s", "command": "python", "cwd": "/srv/tools"}).to_mcp_instance()
+    assert started["cwd"] == "/srv/tools"
