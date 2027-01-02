@@ -47,7 +47,7 @@ thiserror = { workspace = true }
 reqwest = { workspace = true }
 
 # Embedding vectors sent as base64 (already in the tree through reqwest)
-base64 = "0.22"
+base64 = "0.23"
 
 # Logging
 tracing = { workspace = true }

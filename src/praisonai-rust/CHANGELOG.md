@@ -4,8 +4,9 @@ For the crates `praisonai`, `praisonai-derive` and `praisonai-cli`.
 
 ## Unreleased
 
-- **Breaking:** `Error::Yaml` now wraps `String` (with `Error::yaml(...)`) instead of `serde_yaml::Error`, and the YAML backend moved from deprecated `serde_yaml` (`unsafe-libyaml`) to pure-Rust `serde-saphyr` (YAML 1.2 with alias-bomb DoS budgets and snippet-free error formatting).
-- **Breaking:** `PRAISON_COLORS` and the preset statics in `praisonai::presets` (plus `PARITY_AUTONOMY_PRESETS`) now use `std::sync::LazyLock` instead of `once_cell::sync::Lazy`, removing `once_cell` from direct dependencies. Regular deref access is unchanged.
+- **Breaking:** Upgraded `reqwest` from `0.12` to `0.13` (`Error::Http` and `JobsError::Transport` now wrap `reqwest 0.13`'s `Error`), aligning with `rmcp 3.x` and the modern Rust AI ecosystem and switching TLS verification to `rustls-platform-verifier` (OS trust store; minimal Linux containers need `ca-certificates` even for plain `http://` client construction). Deduplicated `base64` to `0.23`.
+- **Breaking:** `Error::Yaml` now wraps `String` (with `Error::yaml(...)`) instead of `serde_yaml::Error`, and the YAML backend moved from deprecated `serde_yaml` (`unsafe-libyaml`) to pure-Rust `serde-saphyr` 3.x (YAML 1.2 with alias-bomb DoS budgets and snippet-free error formatting; raises MSRV to Rust 1.89).
+- **Breaking:** `PRAISON_COLORS` and the preset statics in `praisonai::presets` now use `std::sync::LazyLock` instead of `once_cell::sync::Lazy` (and `PARITY_AUTONOMY_PRESETS` uses `std::sync::LazyLock` instead of `lazy_static`), removing both `once_cell` and `lazy_static` from direct dependencies. Regular deref access is unchanged.
 
 ## 0.6.0
 
