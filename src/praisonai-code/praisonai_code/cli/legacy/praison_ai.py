@@ -92,11 +92,17 @@ def _build_call_args(args, argv=None):
     call server's own defaults (``$PORT``, else 8090 / 127.0.0.1) differ from
     the shared argparse defaults (8005 / 127.0.0.1), so always forwarding
     ``args.port`` would silently move the server off its documented port.
+    A typed ``--model`` goes to the server as ``PRAISONAI_REALTIME_MODEL``.
     """
     raw = sys.argv[1:] if argv is None else list(argv)
 
     def _typed(flag):
         return any(a == flag or a.startswith(flag + "=") for a in raw)
+
+    if _typed("--model") and getattr(args, "model", None):
+        # The call server has no --model option: it reads this variable at
+        # request time, and its .env loading keeps a variable already set.
+        os.environ["PRAISONAI_REALTIME_MODEL"] = args.model
 
     call_args = []
     if getattr(args, "public", False):

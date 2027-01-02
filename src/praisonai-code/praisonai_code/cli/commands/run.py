@@ -2002,7 +2002,7 @@ def run_main(
     session: Optional[str] = typer.Option(None, "--session", "-s", help="Resume a specific session ID"),
     create_session: bool = typer.Option(False, "--create-session", help="Create the specified --session ID if it does not exist"),
     pick: bool = typer.Option(False, "--pick", "--interactive-session", help="Interactively pick a recent session to resume before running (TTY only; ignored with --session/--continue or --json)"),
-    fork: bool = typer.Option(False, "--fork", help="Fork from the specified session (requires --session)"),
+    fork: bool = typer.Option(False, "--fork", help="Work on a copy of the session named by --session or found by --continue"),
     no_save: bool = typer.Option(False, "--no-save", help="Don't auto-save session after execution"),
     # Custom definitions
     agent: Optional[str] = typer.Option(None, "--agent", "-a", help="Use a named custom agent"),
@@ -2360,13 +2360,22 @@ def run_main(
         output.print_error("--create-session requires --session and cannot be used with --fork or --no-save")
         raise typer.Exit(1)
 
-    if fork and not session:
-        output.print_error("--fork requires --session to specify which session to fork from")
+    if fork and not (session or continue_session):
+        output.print_error("--fork requires --continue or --session to specify which session to fork from")
         raise typer.Exit(1)
 
     if continue_session and session:
         output.print_error("Cannot use both --continue and --session together")
         raise typer.Exit(1)
+
+    if fork and continue_session:
+        # The run paths fork a named session, so name the last one here. With
+        # nothing to fork, this is a plain --continue.
+        from ..state.project_sessions import find_last_session
+
+        session = find_last_session()
+        fork = session is not None
+        continue_session = not fork
 
     def report_model_info(message):
         if is_yaml_target and _yaml_json_stdout(output_mode, output):
@@ -2699,7 +2708,7 @@ def run_main(
             "  --continue, -c    Continue the most recent session\n"
             "  --session, -s     Resume a specific session ID\n"
             "  --create-session Create the specified session if absent\n"
-            "  --fork            Fork from specified session\n"
+            "  --fork            Fork the --continue or --session session\n"
             "  --no-save         Don't auto-save session\n"
             "  --agent, -a       Use a named custom agent\n"
             "  --command         Execute a named custom command\n"

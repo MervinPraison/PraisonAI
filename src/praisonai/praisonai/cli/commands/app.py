@@ -5,7 +5,6 @@ Usage:
     praisonai app                    # Start server with default config
     praisonai app --port 9000        # Start on custom port
     praisonai app --config app.yaml  # Load from config file
-    praisonai app --reload           # Enable auto-reload for development
 """
 
 from pathlib import Path
@@ -26,7 +25,7 @@ def app_command(
     config: Optional[Path] = typer.Option(None, "--config", "-c", exists=True,
                                           path_type=str,  # an empty value is an error, not "."
                                           help="Path to config file (YAML)"),
-    reload: bool = typer.Option(False, "--reload", "-r", help="Enable auto-reload for development"),
+    reload: bool = typer.Option(False, "--reload", "-r", help="Has no effect yet; restart the server after a change"),
     debug: bool = typer.Option(False, "--debug", "-d", help="Enable debug mode"),
     name: str = typer.Option("PraisonAI App", "--name", "-n", help="Application name"),
 ):
@@ -43,9 +42,6 @@ def app_command(
         
         # Start on custom port
         praisonai app --port 9000
-        
-        # Enable auto-reload for development
-        praisonai app --reload
         
         # Load agents from config file
         praisonai app --config agents.yaml
