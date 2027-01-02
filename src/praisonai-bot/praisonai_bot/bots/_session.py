@@ -3589,9 +3589,16 @@ class BotSessionManager:
         while (now := time.monotonic()) < deadline:
             if self.running_turns():
                 self._last_work = now
-            elif not self._mirror_tasks and now - self._last_work >= _REPLY_GRACE_SECONDS:
+            elif (
+                not self._mirror_tasks
+                and not self._pending_append_tasks
+                and now - self._last_work >= _REPLY_GRACE_SECONDS
+            ):
                 break
             await asyncio.sleep(0.1)
+        # Pending appends either finish within the drain budget above or are
+        # stopped here, so no worker outlives the manager.
+        await self.stop_pending_appends()
         return self.running_turns()
 
     def running_turns(self) -> int:
@@ -4434,20 +4441,30 @@ class BotSessionManager:
     ) -> None:
         token = self._append_token(key)
         if key in self._pending_append_workers:
-            # Keep later exchanges behind an earlier refused append.
-            self._queue_pending_append(key, prompt, result, token)
+            # Reserve order: this exchange waits behind the one already in
+            # flight or queued for the same session.
+            self._pending_append_queues.setdefault(key, deque()).append((prompt, result, token))
             return
+        self._pending_append_workers[key] = None  # first acquisition in flight
         try:
             await self._append_delivered_exchange_locked(key, prompt, result, token)
         except TurnLockUnavailableError:
-            self._queue_pending_append(key, prompt, result, token)
-
-    def _queue_pending_append(self, key: str, prompt: str, result: str, token: Tuple[int, int]) -> None:
-        queue = self._pending_append_queues.setdefault(key, deque())
-        queue.append((prompt, result, token))
-        worker = self._pending_append_workers.get(key)
-        if worker is not None and not worker.done():
+            queue = self._pending_append_queues.setdefault(key, deque())
+            queue.appendleft((prompt, result, token))
+            self._start_append_worker(key)
             return
+        except BaseException:
+            if self._pending_append_workers.get(key, "missing") is None:
+                self._pending_append_workers.pop(key, None)
+            if not self._pending_append_queues.get(key):
+                self._pending_append_queues.pop(key, None)
+            raise
+        if self._pending_append_workers.get(key, "missing") is None:
+            self._pending_append_workers.pop(key, None)
+        if self._pending_append_queues.get(key):
+            self._start_append_worker(key)
+
+    def _start_append_worker(self, key: str) -> None:
         task = asyncio.get_running_loop().create_task(self._drain_pending_appends(key))
         self._pending_append_workers[key] = task
         self._pending_append_tasks.add(task)
@@ -4495,13 +4512,22 @@ class BotSessionManager:
                     continue
                 except Exception:
                     logger.warning("BotOS: scheduled delivery history update failed", exc_info=True)
-                    queue.clear()
-                    return
+                    queue.popleft()  # drop only the failed head; keep later exchanges
+                    delay = self._APPEND_RETRY_INITIAL_SECONDS
+                    continue
                 queue.popleft()
                 delay = self._APPEND_RETRY_INITIAL_SECONDS
         finally:
-            if not queue:
-                self._pending_append_queues.pop(key, None)
+            self._pending_append_queues.pop(key, None)
+
+    async def stop_pending_appends(self) -> None:
+        """Cancel queued delivered-history appends at shutdown and drop them."""
+        tasks = [task for task in self._pending_append_tasks if not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._pending_append_queues.clear()
 
     def seed_history(
         self, storage_key: str, history: List[Dict[str, Any]]
