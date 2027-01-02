@@ -535,6 +535,8 @@ def _called_actions(chain: List[Any], given: List[Any]) -> List[Any]:
                 bound = inspect.signature(level.func).bind_partial(*level.args).arguments
                 if "action" in bound:
                     return [bound["action"]]
+            # Its own signature: metadata that ``wraps`` copied describes another callable.
+            entry = functools.partial(level.func, *level.args, **level.keywords)
         elif not inspect.isroutine(level):
             target = None if inspect.isclass(level) else getattr(level, "_signature_target", None)
             # A class is run by the method that the agent picks for it, ``_run`` first.

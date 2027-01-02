@@ -594,3 +594,21 @@ def test_the_bound_owner_of_a_partial_comes_before_copied_metadata():
     public, protected = Mail({"send": None}), Mail({"send": "critical"})
     wrapper = functools.wraps(public.send)(functools.partial(Mail.send, protected))
     assert action_approval_risk(wrapper) == "critical"
+
+
+def test_copied_metadata_does_not_pick_the_action_of_a_partial():
+    import functools
+
+    from praisonaiagents.approval.utils import action_approval_risk
+
+    class Mail:
+        approval_actions = {"send": "critical"}
+
+        def run(self, action="list", **kwargs):
+            return action
+
+        def send(self, to):
+            return "sent"
+
+    wrapper = functools.wraps(Mail().run)(functools.partial(Mail.send, Mail()))
+    assert action_approval_risk(wrapper) == "critical"
