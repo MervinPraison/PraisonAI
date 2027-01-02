@@ -177,3 +177,58 @@ def test_only_a_request_someone_waits_on_counts():
         assert not manager.has_waiters()
 
     asyncio.run(run())
+
+
+def test_the_drain_waits_for_an_http_turn_to_finish():
+    """No session tracks it: its approval needs the listener, and it may ask again."""
+    from praisonai_bot.gateway.server import WebSocketGateway
+
+    async def run():
+        gateway = WebSocketGateway()
+        gateway._shutdown_drain_timeout = 10
+        pending = [True]
+        gateway._has_pending_approvals = lambda: pending[0]
+        gateway._http_turns = 1
+        draining = asyncio.ensure_future(gateway._drain_pending_approvals())
+        await asyncio.sleep(0.3)
+        pending[0] = False  # answered, and the turn still runs
+        await asyncio.sleep(0.3)
+        assert not draining.done()
+        gateway._http_turns = 0
+        await asyncio.wait_for(draining, 2)
+
+    asyncio.run(run())
+
+
+def test_the_scheduler_claims_nothing_while_the_shutdown_waits(monkeypatch, tmp_path):
+    from praisonaiagents.scheduler.store import FileScheduleStore
+
+    import praisonaiagents.scheduler as scheduler
+    from praisonai_bot.gateway.server import WebSocketGateway
+    from praisonai_bot.scheduler.executor import ScheduledAgentExecutor
+
+    monkeypatch.setenv("PRAISONAI_KANBAN_DB", str(tmp_path / "kanban.db"))
+    monkeypatch.setattr(scheduler, "get_default_store", lambda: FileScheduleStore(store_dir=str(tmp_path)))
+    ticks = []
+
+    async def tick_all(self):
+        ticks.append(1)
+        return []
+
+    monkeypatch.setattr(ScheduledAgentExecutor, "tick_all", tick_all)
+
+    async def run():
+        gateway = WebSocketGateway()
+        gateway._shutdown_draining = True
+        gateway._start_scheduler_tick(interval=0.01)
+        try:
+            await asyncio.sleep(0.2)
+            assert not ticks
+            gateway._shutdown_draining = False
+            await asyncio.sleep(0.2)
+            assert ticks
+        finally:
+            gateway._scheduler_task.cancel()
+            await asyncio.gather(gateway._scheduler_task, return_exceptions=True)
+
+    asyncio.run(run())

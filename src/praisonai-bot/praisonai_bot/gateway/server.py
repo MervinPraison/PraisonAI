@@ -1869,6 +1869,7 @@ class WebSocketGateway:
         self._is_running = False
         self._draining = False
         self._shutdown_draining = False  # a shutdown drain owns _draining
+        self._http_turns = 0  # HTTP requests now running a turn
         self._managed_shutdown = False
         self._started_at: Optional[float] = None
         self._server = None
@@ -3916,19 +3917,27 @@ class WebSocketGateway:
         body_cap = max(DEFAULT_MAX_BODY_BYTES, 25 * 1024 * 1024)
         def refuse_turns_while_draining(app):
             async def call(scope, receive, send):
-                if scope["type"] == "http" and scope["method"] == "POST" and self._shutdown_draining:
-                    path = scope["path"]
-                    # Approval answers and cancels still get through.
-                    if path.startswith("/hooks/") or path in (
+                path = scope.get("path", "")
+                # Only requests that start a turn: answers and cancels pass.
+                if not (scope["type"] == "http" and scope["method"] == "POST" and (
+                    path.startswith("/hooks/") or path in (
                         "/v1/chat/completions", "/v1/responses", "/mcp", "/_wake",
-                    ):
-                        await JSONResponse(
-                            {"error": {"code": "draining", "message": "The gateway is restarting."}},
-                            status_code=503,
-                            headers={"Retry-After": "5"},
-                        )(scope, receive, send)
-                        return
-                await app(scope, receive, send)
+                    )
+                )):
+                    await app(scope, receive, send)
+                    return
+                if self._shutdown_draining:
+                    await JSONResponse(
+                        {"error": {"code": "draining", "message": "The gateway is restarting."}},
+                        status_code=503,
+                        headers={"Retry-After": "5"},
+                    )(scope, receive, send)
+                    return
+                self._http_turns += 1
+                try:
+                    await app(scope, receive, send)
+                finally:
+                    self._http_turns -= 1
 
             return call
 
@@ -5330,6 +5339,11 @@ class WebSocketGateway:
                 ),
                 timeout + 1.0,
             )
+            # No session tracks an HTTP turn, which may also ask again.
+            while (
+                getattr(self, "_http_turns", 0) or self._has_pending_approvals()
+            ) and time.monotonic() - started < timeout:
+                await asyncio.sleep(0.1)
         except asyncio.TimeoutError:
             logger.warning("Approvals still pending after the drain timeout")
         except Exception as e:
@@ -11195,7 +11209,11 @@ class WebSocketGateway:
                     try:
                         executor._run_policy = self._build_run_policy()
                         estop = getattr(self, "_estop", None)
-                        if estop is None or not estop.is_engaged():  # else the jobs stay due
+                        # Else the jobs stay due: a job claimed while the shutdown
+                        # waits on an approval would be cut and its run lost.
+                        if (estop is None or not estop.is_engaged()) and not getattr(
+                            self, "_shutdown_draining", False
+                        ):
                             await executor.tick_all()
                         failures = 0
                     except asyncio.CancelledError:
