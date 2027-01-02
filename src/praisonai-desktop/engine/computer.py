@@ -2529,6 +2529,67 @@ class _ComputerSessionManager:
                 pass
         return tools_obj
 
+    def _attach_bridge_locked(self, mode: str, execution_target: str) -> None:
+        """Connect the driver and the overlay to the session and report its state."""
+        socket_path, computer_token = _get_bridge_env_pair()
+        if socket_path and execution_target == "host" and mode != "dry-run":
+            if (
+                self.active_driver is not None
+                and self._is_bridge_driver
+                and self._is_driver_usable_locked(self.active_driver)
+            ):
+                drv = self.active_driver
+                reused_drv = True
+            else:
+                reused_drv = False
+                if self.active_driver is not None:
+                    self._teardown_driver_locked(close_overlay=False)
+                try:
+                    drv = _create_bridge_driver(
+                        endpoint=socket_path,
+                        token=computer_token,
+                        timeout_s=5.0,
+                        session_id=self.session_id or "",
+                    )
+                except Exception as exc:
+                    drv = None
+                    self.last_error = scrub_text(str(exc))
+            if drv is not None:
+                self.active_driver = drv
+                self._is_bridge_driver = True
+                if not reused_drv:
+                    self._attach_bridge_notifications_locked(drv)
+                overlay = (
+                    self.active_overlay
+                    if (reused_drv and self.active_overlay is not None)
+                    else _create_bridge_overlay(drv)
+                )
+                self.active_overlay = overlay
+                if overlay is not None:
+                    try:
+                        overlay.open()
+                    except Exception as exc:
+                        self.last_error = scrub_text(str(exc))
+                    try:
+                        trust = mode if self.state == "running" else "paused"
+                        overlay.set_trust_state(trust, f"Session {self.state} ({mode})")
+                    except Exception as exc:
+                        self.last_error = scrub_text(str(exc))
+                self._notify_bridge_on_driver(
+                    drv,
+                    state=self.state,
+                    mode=mode,
+                    message=f"Session {self.state} ({mode})",
+                )
+            else:
+                self.bridge_notified = False
+        else:
+            self._notify_bridge(
+                state=self.state,
+                mode=mode,
+                message=f"Session {self.state} ({mode})",
+            )
+
     def start(
         self,
         *,
@@ -2600,63 +2661,7 @@ class _ComputerSessionManager:
                     self.last_error = scrub_text(str(exc))
 
             # Establish or reuse persistent bridge driver + open visual overlay when running on host.
-            socket_path, computer_token = _get_bridge_env_pair()
-            if socket_path and execution_target == "host" and mode != "dry-run":
-                if (
-                    self.active_driver is not None
-                    and self._is_bridge_driver
-                    and self._is_driver_usable_locked(self.active_driver)
-                ):
-                    drv = self.active_driver
-                    reused_drv = True
-                else:
-                    reused_drv = False
-                    if self.active_driver is not None:
-                        self._teardown_driver_locked(close_overlay=False)
-                    try:
-                        drv = _create_bridge_driver(
-                            endpoint=socket_path,
-                            token=computer_token,
-                            timeout_s=5.0,
-                            session_id=sid,
-                        )
-                    except Exception as exc:
-                        drv = None
-                        self.last_error = scrub_text(str(exc))
-                if drv is not None:
-                    self.active_driver = drv
-                    self._is_bridge_driver = True
-                    if not reused_drv:
-                        self._attach_bridge_notifications_locked(drv)
-                    overlay = (
-                        self.active_overlay
-                        if (reused_drv and self.active_overlay is not None)
-                        else _create_bridge_overlay(drv)
-                    )
-                    self.active_overlay = overlay
-                    if overlay is not None:
-                        try:
-                            overlay.open()
-                        except Exception as exc:
-                            self.last_error = scrub_text(str(exc))
-                        try:
-                            overlay.set_trust_state(mode, f"Session running ({mode})")
-                        except Exception as exc:
-                            self.last_error = scrub_text(str(exc))
-                    self._notify_bridge_on_driver(
-                        drv,
-                        state="running",
-                        mode=mode,
-                        message=f"Session running ({mode})",
-                    )
-                else:
-                    self.bridge_notified = False
-            else:
-                self._notify_bridge(
-                    state="running",
-                    mode=mode,
-                    message=f"Session running ({mode})",
-                )
+            self._attach_bridge_locked(mode, execution_target)
 
             try:
                 self.active_tools = self._build_tools_locked(
@@ -2711,64 +2716,7 @@ class _ComputerSessionManager:
             self.app_scope = list(app_scope or ())
             self.local_only = bool(local_only)
 
-            socket_path, computer_token = _get_bridge_env_pair()
-            if socket_path and execution_target == "host":
-                if (
-                    self.active_driver is not None
-                    and self._is_bridge_driver
-                    and self._is_driver_usable_locked(self.active_driver)
-                ):
-                    drv = self.active_driver
-                    reused_drv = True
-                else:
-                    reused_drv = False
-                    if self.active_driver is not None:
-                        self._teardown_driver_locked(close_overlay=False)
-                    try:
-                        drv = _create_bridge_driver(
-                            endpoint=socket_path,
-                            token=computer_token,
-                            timeout_s=5.0,
-                            session_id=self.session_id or "",
-                        )
-                    except Exception as exc:
-                        drv = None
-                        self.last_error = scrub_text(str(exc))
-                if drv is not None:
-                    self.active_driver = drv
-                    self._is_bridge_driver = True
-                    if not reused_drv:
-                        self._attach_bridge_notifications_locked(drv)
-                    overlay = (
-                        self.active_overlay
-                        if (reused_drv and self.active_overlay is not None)
-                        else _create_bridge_overlay(drv)
-                    )
-                    self.active_overlay = overlay
-                    if overlay is not None:
-                        try:
-                            overlay.open()
-                        except Exception as exc:
-                            self.last_error = scrub_text(str(exc))
-                        try:
-                            trust = mode if self.state == "running" else "paused"
-                            overlay.set_trust_state(trust, f"Session {self.state} ({mode})")
-                        except Exception as exc:
-                            self.last_error = scrub_text(str(exc))
-                    self._notify_bridge_on_driver(
-                        drv,
-                        state=self.state,
-                        mode=mode,
-                        message=f"Session {self.state} ({mode})",
-                    )
-                else:
-                    self.bridge_notified = False
-            else:
-                self._notify_bridge(
-                    state=self.state,
-                    mode=mode,
-                    message=f"Session {self.state} ({mode})",
-                )
+            self._attach_bridge_locked(mode, execution_target)
 
             try:
                 self.active_tools = self._build_tools_locked(
