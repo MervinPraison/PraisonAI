@@ -255,3 +255,58 @@ def test_run_yaml_uses_workflow_status_even_when_the_text_is_identical(
     assert isinstance(text, str)
     outcome = {"status": "completed", "output": str(text)}
     assert runner(str(yaml_file), no_save=True) == text
+
+
+_ALL_FINDINGS_YAML = """
+topic: haiku
+roles:
+  writer:
+    backstory: "You write haiku"
+    tasks:
+      draft: {}
+steps:
+  - name: draft
+    description: "Write a haiku"
+  - parallel:
+      - description: "Check the metre"
+"""
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        (
+            _ALL_FINDINGS_YAML,
+            [
+                "Use 'agents' instead of 'roles'",
+                "Use 'name' instead of 'topic'",
+                "Agent 'writer': Use 'instructions' instead of 'backstory'",
+                "Agent 'writer': Use 'steps' at top level instead of nested 'tasks'",
+                "Step 'draft': Use 'action' instead of 'description'",
+                "Parallel step 1: Use 'action' instead of 'description'",
+            ],
+        ),
+        (_GOOD_YAML, []),
+        ("{}", []),
+    ],
+    ids=["every-finding", "none", "empty"],
+)
+def test_field_name_suggestions(host, text, expected):
+    import yaml
+
+    from praisonai.cli.features.workflow import WorkflowHandler
+
+    data = yaml.safe_load(text)
+    assert host._get_canonical_suggestions(data) == expected
+    assert WorkflowHandler()._get_canonical_suggestions(data) == expected
+
+
+def test_legacy_suggestions_come_from_the_handler(host, monkeypatch):
+    from praisonai.cli.features.workflow import WorkflowHandler
+
+    monkeypatch.setattr(
+        WorkflowHandler,
+        "_get_canonical_suggestions",
+        lambda self, data: ["from the handler", data],
+    )
+    assert host._get_canonical_suggestions({}) == ["from the handler", {}]
