@@ -6142,17 +6142,20 @@ Your Role: {self.role}
                 if self._retrieval_config is not None:
                     knowledge_config = self._retrieval_config.to_knowledge_config()
 
-                self.knowledge = Knowledge(knowledge_config)
-                self._rag_instance = None  # An earlier attempt's RAG reads the store of that attempt
-
-                # Reads keep using the scope the sources were stored under, even if
-                # user_id is assigned later (AgentTeam and the gateway do that).
-                self._knowledge_partition = {
+                # Publish the store only after its partition is initialized: a
+                # failure in partition_key() must not leave a store with no scope.
+                knowledge = Knowledge(knowledge_config)
+                partition = {
                     "user_id": self.user_id or _DEFAULT_USER_ID,
                     "agent_id": self._knowledge_agent_id or partition_key(self.name, self._knowledge_sources),
                 }
+                self.knowledge = knowledge
+                self._rag_instance = None  # An earlier attempt's RAG reads the store of that attempt
+                # Reads keep using the scope the sources were stored under, even if
+                # user_id is assigned later (AgentTeam and the gateway do that).
+                self._knowledge_partition = partition
                 # This agent's per-instance id keeps working as a filter on its store.
-                self.knowledge._agent_partitions = {self.agent_id: self._knowledge_partition}
+                knowledge._agent_partitions = {self.agent_id: partition}
 
             stored = partition_entries(
                 self.knowledge, self._knowledge_partition, self._knowledge_agent_id or self.agent_id)
@@ -6160,7 +6163,7 @@ Your Role: {self.role}
                 # Storing now could duplicate every source; a later use tries again
                 self._knowledge_retry_at = time.monotonic() + self._KNOWLEDGE_RETRY_SECONDS
                 return
-            completed = self._knowledge_completed_sources
+            completed = set(self._knowledge_completed_sources)
             failed: Dict[str, str] = {}
             seen: set = set()
             for source in self._knowledge_sources:

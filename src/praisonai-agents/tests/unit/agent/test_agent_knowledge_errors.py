@@ -461,3 +461,53 @@ def test_unreadable_file_in_directory_is_reported(isolated_cwd, monkeypatch):
     from praisonaiagents.knowledge import Knowledge
     failure = indexing.index_source(Knowledge(), str(folder), {}, {})
     assert failure and "1 file(s) failed to ingest" in failure
+
+
+def test_completion_state_is_copied_for_history_forks(isolated_cwd, monkeypatch):
+    import copy
+    import praisonaiagents.knowledge.indexing as indexing
+
+    (isolated_cwd / "doc.md").write_text("Refund window is 14 days.")
+    monkeypatch.setattr(indexing, "index_source", lambda *a, **k: None)
+    original = Agent(
+        name="s", instructions="Answer.", model="gpt-4o-mini", knowledge=["doc.md"]
+    )
+    fork = copy.copy(original)
+    fork._knowledge_lock = __import__("threading").RLock()
+    fork._knowledge_completed_sources = original._knowledge_completed_sources
+    fork.knowledge = None
+    fork._knowledge_processed = False
+
+    fork._ensure_knowledge_processed()
+    assert "doc.md" in fork._knowledge_completed_sources
+    assert original._knowledge_completed_sources == set()
+
+
+def test_partition_key_failure_does_not_publish_store(isolated_cwd, monkeypatch):
+    import praisonaiagents.knowledge.indexing as indexing
+
+    (isolated_cwd / "doc.md").write_text("Refund window is 14 days.")
+    real_partition_key = indexing.partition_key
+    calls = []
+
+    def flaky_partition_key(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            raise UnicodeEncodeError("utf-8", "\udcff", 0, 1, "invalid start byte")
+        return real_partition_key(*args, **kwargs)
+
+    monkeypatch.setattr(indexing, "partition_key", flaky_partition_key)
+    monkeypatch.setattr(indexing, "index_source", lambda *a, **k: None)
+    agent = Agent(
+        name="s", instructions="Answer.", model="gpt-4o-mini", knowledge=["doc.md"]
+    )
+
+    with pytest.raises(UnicodeEncodeError):
+        agent._ensure_knowledge_processed()
+    assert agent.knowledge is None
+    assert agent._knowledge_partition is None
+
+    agent._ensure_knowledge_processed()
+    assert agent.knowledge is not None
+    assert agent._knowledge_partition is not None
+    assert agent._knowledge_processed is True
