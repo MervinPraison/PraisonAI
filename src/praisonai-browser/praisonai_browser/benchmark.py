@@ -326,14 +326,9 @@ class BrowserBenchmark:
     
     async def _check_bridge_server(self) -> bool:
         """Check if bridge server is running."""
-        try:
-            import aiohttp
-            async with aiohttp.ClientSession() as session:
-                async with session.get(f"http://localhost:{self._bridge_port}/health", 
-                                       timeout=aiohttp.ClientTimeout(total=2)) as resp:
-                    return resp.status == 200
-        except Exception:
-            return False
+        from ._health import is_up
+
+        return await is_up(f"http://localhost:{self._bridge_port}/health", 2)
     
     async def _check_cdp_available(self) -> bool:
         """Check if Chrome CDP is available."""
