@@ -103,11 +103,6 @@ class E2BCompute(SyncComputeProvider):
             created_at=time.time(),
         )
 
-    async def shutdown(self, instance_id: str) -> None:
-        import asyncio
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._shutdown_sync, instance_id)
-
     def _shutdown_sync(self, instance_id: str) -> None:
         info = self._sandboxes.pop(instance_id, None)
         if info:
