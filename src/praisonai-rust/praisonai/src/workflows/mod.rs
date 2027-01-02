@@ -30,11 +30,12 @@ use std::sync::Arc;
 use tokio::sync::OnceCell;
 
 use crate::agent::{Agent, RunOutput, ToolCallRecord};
+use crate::conditions::{ConditionProtocol, ExpressionCondition};
 use crate::display;
 use crate::error::{AgentFailure, Error, Result};
 use crate::handoff::{self, ContextPolicy, Handoff, HandoffConfig};
 use crate::sync::catch_panic;
-use crate::task::{OnError, Task, TaskOutput, TaskType};
+use crate::task::{record_started_tools, OnError, Task, TaskOutput, TaskType};
 
 /// Most agents running at once, unless set. The same as an agent's own limit
 /// for tools.
@@ -176,7 +177,7 @@ impl Runner {
 
     fn finish(self, outcome: Result<String>) -> WorkflowRun {
         WorkflowRun {
-            outcome: outcome.map_err(|error| with_effects(error, self.tool_calls)),
+            outcome: outcome.map_err(|error| merge_prior_tool_calls(error, self.tool_calls)),
             context: self.context,
         }
     }
@@ -254,13 +255,35 @@ impl Runner {
     }
 }
 
-/// Say in the error of a failed workflow that agents which succeeded had started
-/// tools, so that nobody runs it again, and with it their effects, unaware.
-fn with_effects(error: Error, tool_calls: Vec<ToolCallRecord>) -> Error {
-    if tool_calls.is_empty() {
+/// Prepend tool calls that started in earlier iterations or tasks onto `error`
+/// without double-wrapping [`Error::RunInterrupted`] or dropping prior effects.
+pub(crate) fn merge_prior_tool_calls(
+    error: Error,
+    mut earlier: Vec<ToolCallRecord>,
+) -> Error {
+    if earlier.is_empty() {
         return error;
     }
     match error {
+        Error::RunInterrupted { mut run, source } => {
+            earlier.extend(run.tool_calls);
+            run.tool_calls = earlier;
+            Error::RunInterrupted { run, source }
+        }
+        Error::MaxIterations(mut run) => {
+            earlier.extend(run.tool_calls);
+            run.tool_calls = earlier;
+            Error::MaxIterations(run)
+        }
+        Error::InvalidOutput { problem, mut run } => {
+            earlier.extend(run.tool_calls);
+            run.tool_calls = earlier;
+            Error::InvalidOutput { problem, run }
+        }
+        Error::WithContext { context, source } => Error::WithContext {
+            context,
+            source: Box::new(merge_prior_tool_calls(*source, earlier)),
+        },
         Error::AgentFailures(mut failures) => {
             for failure in &mut failures {
                 failure.others_had_effects = true;
@@ -270,7 +293,7 @@ fn with_effects(error: Error, tool_calls: Vec<ToolCallRecord>) -> Error {
         other => Error::RunInterrupted {
             source: Box::new(other),
             run: Box::new(RunOutput {
-                tool_calls,
+                tool_calls: earlier,
                 ..RunOutput::default()
             }),
         },
@@ -630,9 +653,14 @@ impl AgentTeam {
                 has_explicit_routing = true;
             }
 
+            let has_exit = task
+                .next_tasks
+                .iter()
+                .any(|target| target.trim().eq_ignore_ascii_case("exit"));
             if task.task_type == TaskType::Task
                 && task.when.is_none()
                 && task.condition.is_empty()
+                && !has_exit
             {
                 unconditional_edges[idx] = next_indices;
             }
@@ -680,7 +708,7 @@ impl AgentTeam {
 
         while let Some(idx) = queue.pop_front() {
             if steps >= max_steps {
-                return Err(with_effects(
+                return Err(merge_prior_tool_calls(
                     Error::workflow(format!(
                         "task workflow exceeded max_steps ({max_steps})"
                     )),
@@ -711,7 +739,22 @@ impl AgentTeam {
                     }
 
                     let next_indices: Vec<usize> = if !has_explicit_routing {
-                        if idx + 1 < tasks.len() {
+                        let should_advance = if task.task_type == TaskType::Task {
+                            if let Some(expr) = &task.when {
+                                let eval_ctx = task.build_eval_context(&context, Some(&output));
+                                match ExpressionCondition::new(expr).try_evaluate(&eval_ctx) {
+                                    Ok(passed) => passed,
+                                    Err(error) => {
+                                        return Err(merge_prior_tool_calls(error, tool_calls));
+                                    }
+                                }
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        };
+                        if should_advance && idx + 1 < tasks.len() {
                             vec![idx + 1]
                         } else {
                             Vec::new()
@@ -719,24 +762,55 @@ impl AgentTeam {
                     } else {
                         let eval_ctx = task.build_eval_context(&context, Some(&output));
                         let next_targets = if task.task_type == TaskType::Loop
-                            && task.when.is_some()
-                            && task.else_task.is_none()
-                            && !task.next_tasks.is_empty()
+                            && task.loop_over.is_none()
                         {
-                            if task
+                            let resolved = if !task.condition.is_empty()
+                                && task.else_task.is_none()
+                            {
+                                let raw = task.resolve_condition_targets(&output);
+                                if raw
+                                    .iter()
+                                    .any(|target| target.trim().eq_ignore_ascii_case("exit"))
+                                {
+                                    Vec::new()
+                                } else {
+                                    raw.into_iter()
+                                        .filter(|target| !task.matches_identifier(target))
+                                        .collect()
+                                }
+                            } else if task.when.is_some() && task.else_task.is_none() {
+                                Vec::new()
+                            } else {
+                                match task.resolve_next_tasks(&output, &eval_ctx) {
+                                    Ok(targets) => targets
+                                        .into_iter()
+                                        .filter(|target| !task.matches_identifier(target))
+                                        .collect(),
+                                    Err(error) => {
+                                        return Err(merge_prior_tool_calls(error, tool_calls));
+                                    }
+                                }
+                            };
+                            if !resolved.is_empty() {
+                                resolved
+                            } else if task
                                 .next_tasks
                                 .iter()
                                 .any(|target| target.trim().eq_ignore_ascii_case("exit"))
                             {
                                 Vec::new()
                             } else {
-                                task.next_tasks.clone()
+                                task.next_tasks
+                                    .iter()
+                                    .filter(|target| !task.matches_identifier(target))
+                                    .cloned()
+                                    .collect()
                             }
                         } else {
                             match task.resolve_next_tasks(&output, &eval_ctx) {
                                 Ok(targets) => targets,
                                 Err(error) => {
-                                    return Err(with_effects(error, tool_calls));
+                                    return Err(merge_prior_tool_calls(error, tool_calls));
                                 }
                             }
                         };
@@ -751,22 +825,18 @@ impl AgentTeam {
 
                     outputs.push(output);
                     for next_idx in next_indices {
-                        queue.push_back(next_idx);
+                        if !queue.contains(&next_idx) {
+                            queue.push_back(next_idx);
+                        }
                     }
                 }
                 Err(error) => {
                     if task.config.on_error == OnError::Continue {
                         if let Some(partial) = error.partial_run() {
-                            for call in &partial.tool_calls {
-                                if call.started {
-                                    let mut stripped = call.clone();
-                                    stripped.result.value = serde_json::Value::Null;
-                                    tool_calls.push(stripped);
-                                }
-                            }
+                            record_started_tools(&mut tool_calls, partial);
                         }
                         if !has_explicit_routing {
-                            if idx + 1 < tasks.len() {
+                            if idx + 1 < tasks.len() && !queue.contains(&(idx + 1)) {
                                 queue.push_back(idx + 1);
                             }
                         } else if !task
@@ -776,12 +846,14 @@ impl AgentTeam {
                         {
                             for target in &task.next_tasks {
                                 if let Some(target_idx) = resolve_target(target) {
-                                    queue.push_back(target_idx);
+                                    if !queue.contains(&target_idx) {
+                                        queue.push_back(target_idx);
+                                    }
                                 }
                             }
                         }
                     } else {
-                        return Err(with_effects(error, tool_calls));
+                        return Err(merge_prior_tool_calls(error, tool_calls));
                     }
                 }
             }
@@ -1809,5 +1881,220 @@ mod tests {
             .unwrap_err();
         assert!(err.has_effects() && !err.is_retryable(), "{err}");
         assert_eq!(err.partial_run().unwrap().tool_calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn execute_tasks_merges_effects_across_tasks_without_double_wrapping() {
+        #[derive(Default)]
+        struct PayAndFail(std::sync::atomic::AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl LlmProvider for PayAndFail {
+            async fn chat(
+                &self,
+                _: &[Message],
+                _: Option<&[ToolDefinition]>,
+            ) -> Result<LlmResponse> {
+                match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(LlmResponse {
+                        tool_calls: vec![ToolCall::new("pay_2", "pay", "{}")],
+                        ..Default::default()
+                    }),
+                    _ => Err(rate_limited()),
+                }
+            }
+            async fn chat_stream(
+                &self,
+                _: &[Message],
+                _: Option<&[ToolDefinition]>,
+            ) -> Result<Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin>>
+            {
+                Err(Error::unsupported("not used"))
+            }
+            fn model(&self) -> &str {
+                "m"
+            }
+        }
+
+        let make_pay_tool = || {
+            FunctionTool::new("pay", "", serde_json::json!({"type": "object"}), |_| {
+                std::future::ready(Ok("ok".into()))
+            })
+        };
+
+        let first_llm = mock(&["", "paid-1"]);
+        first_llm.add_tool_calls(vec![ToolCall::new("pay_1", "pay", "{}")]);
+        let first_agent = Agent::new()
+            .name("payer1")
+            .llm_provider(first_llm)
+            .tool(make_pay_tool())
+            .build()
+            .unwrap();
+        let second_agent = Agent::new()
+            .name("payer2")
+            .llm_provider(Arc::new(PayAndFail::default()))
+            .tool(make_pay_tool())
+            .build()
+            .unwrap();
+
+        let team = AgentTeam::new()
+            .agent(first_agent)
+            .agent(second_agent)
+            .build();
+        let mut tasks = vec![
+            Task::new("First pay").name("first").next_task("second").build(),
+            Task::new("Second pay").name("second").build(),
+        ];
+
+        let err = team.execute_tasks(&mut tasks, HashMap::new()).await.unwrap_err();
+        assert!(err.has_effects() && !err.is_retryable(), "{err}");
+        assert_eq!(err.llm_failure().unwrap().kind, LlmErrorKind::RateLimited);
+        match &err {
+            Error::RunInterrupted { source, run } => {
+                assert!(
+                    !matches!(source.as_ref(), Error::RunInterrupted { .. }),
+                    "RunInterrupted must not be double-wrapped: {err:?}"
+                );
+                let ids: Vec<&str> = run.tool_calls.iter().map(|c| c.id.as_str()).collect();
+                assert_eq!(ids, ["pay_1", "pay_2"]);
+            }
+            other => panic!("expected single RunInterrupted, got {other:?}"),
+        }
+
+        // Also verify OnError::Continue accumulates partial_run tool calls into a subsequent failure.
+        let cont_agent1 = Agent::new()
+            .name("c1")
+            .llm_provider(Arc::new(PayAndFail::default()))
+            .tool(make_pay_tool())
+            .build()
+            .unwrap();
+        let cont_agent2 = Agent::new()
+            .name("c2")
+            .llm_provider(Arc::new(PayAndFail::default()))
+            .tool(make_pay_tool())
+            .build()
+            .unwrap();
+        let cont_team = AgentTeam::new()
+            .agent(cont_agent1)
+            .agent(cont_agent2)
+            .build();
+        let mut cont_tasks = vec![
+            Task::new("First fails with effect")
+                .name("first")
+                .on_error(OnError::Continue)
+                .next_task("second")
+                .build(),
+            Task::new("Second fails with effect").name("second").build(),
+        ];
+        let err = cont_team
+            .execute_tasks(&mut cont_tasks, HashMap::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.partial_run().unwrap().tool_calls.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn execute_tasks_loop_condition_exit_falls_back_to_next_task() {
+        let llm = mock(&["retry", "done", "published"]);
+        let team = AgentTeam::new().agent(agent("worker", &llm)).build();
+
+        let mut tasks = vec![
+            Task::new("Refine")
+                .name("refine")
+                .loop_task()
+                .condition("retry", vec!["refine".into()])
+                .next_task("publish")
+                .max_iterations(5)
+                .build(),
+            Task::new("Publish {{refine}}").name("publish").build(),
+        ];
+
+        let outputs = team.execute_tasks(&mut tasks, HashMap::new()).await.unwrap();
+        let raws: Vec<&str> = outputs.iter().map(|o| o.raw.as_str()).collect();
+        assert_eq!(raws, ["done", "published"]);
+        assert!(tasks[0].is_completed());
+        assert!(tasks[1].is_completed());
+    }
+
+    #[tokio::test]
+    async fn execute_tasks_diamond_dag_executes_join_once() {
+        let llm = mock(&["started", "left-done", "right-done", "joined"]);
+        let team = AgentTeam::new().agent(agent("worker", &llm)).build();
+
+        let mut tasks = vec![
+            Task::new("Start")
+                .name("start")
+                .is_start(true)
+                .next_task("left")
+                .next_task("right")
+                .build(),
+            Task::new("Left").name("left").next_task("join").build(),
+            Task::new("Right").name("right").next_task("join").build(),
+            Task::new("Join {{left}} and {{right}}").name("join").build(),
+        ];
+
+        let outputs = team.execute_tasks(&mut tasks, HashMap::new()).await.unwrap();
+        let raws: Vec<&str> = outputs.iter().map(|o| o.raw.as_str()).collect();
+        assert_eq!(raws, ["started", "left-done", "right-done", "joined"]);
+        assert_eq!(llm.requests().len(), 4);
+        assert!(last_prompt(&llm).contains("Join left-done and right-done"));
+    }
+
+    #[tokio::test]
+    async fn execute_tasks_linear_when_gates_next_task() {
+        // When `when` evaluates to false, linear chain stops before `next`.
+        let llm_stop = mock(&[r#"{"score": 40}"#, "should-not-run"]);
+        let team_stop = AgentTeam::new().agent(agent("worker", &llm_stop)).build();
+        let mut stop_tasks = vec![
+            Task::new("Check")
+                .name("check")
+                .when("score >= 80")
+                .build(),
+            Task::new("Next").name("next").build(),
+        ];
+        let outputs = team_stop
+            .execute_tasks(&mut stop_tasks, HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(outputs.len(), 1);
+        assert!(stop_tasks[0].is_completed());
+        assert_eq!(stop_tasks[1].status, crate::task::TaskStatus::NotStarted);
+        assert_eq!(llm_stop.requests().len(), 1);
+
+        // When `when` evaluates to true, linear chain advances to `next`.
+        let llm_go = mock(&[r#"{"score": 90}"#, "ran-next"]);
+        let team_go = AgentTeam::new().agent(agent("worker", &llm_go)).build();
+        let mut go_tasks = vec![
+            Task::new("Check")
+                .name("check")
+                .when("score >= 80")
+                .build(),
+            Task::new("Next").name("next").build(),
+        ];
+        let outputs = team_go
+            .execute_tasks(&mut go_tasks, HashMap::new())
+            .await
+            .unwrap();
+        let raws: Vec<&str> = outputs.iter().map(|o| o.raw.as_str()).collect();
+        assert_eq!(raws, [r#"{"score": 90}"#, "ran-next"]);
+        assert!(go_tasks[1].is_completed());
+    }
+
+    #[tokio::test]
+    async fn execute_tasks_next_tasks_with_exit_is_not_flagged_as_cycle() {
+        let llm = mock(&["a-out", "b-out"]);
+        let team = AgentTeam::new().agent(agent("worker", &llm)).build();
+        let mut tasks = vec![
+            Task::new("A").name("a").next_task("b").build(),
+            Task::new("B")
+                .name("b")
+                .next_task("a")
+                .next_task("exit")
+                .build(),
+        ];
+
+        let outputs = team.execute_tasks(&mut tasks, HashMap::new()).await.unwrap();
+        let raws: Vec<&str> = outputs.iter().map(|o| o.raw.as_str()).collect();
+        assert_eq!(raws, ["a-out", "b-out"]);
     }
 }

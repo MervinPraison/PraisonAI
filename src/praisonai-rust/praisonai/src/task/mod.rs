@@ -27,6 +27,7 @@ use crate::conditions::{
     ConditionProtocol, DictCondition, ExpressionCondition, RoutingConditionProtocol,
 };
 use crate::error::{Error, Result};
+use crate::workflows::merge_prior_tool_calls;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -382,24 +383,7 @@ impl Task {
                 }
             }
         } else if !self.condition.is_empty() {
-            let decision = extract_decision(output);
-            let mut dict = DictCondition::new("decision");
-            for (key, route_targets) in &self.condition {
-                if key.trim().eq_ignore_ascii_case("default") {
-                    dict = dict.default_targets(route_targets.clone());
-                } else {
-                    let lower = key.trim().to_lowercase();
-                    dict.routes
-                        .entry(lower)
-                        .or_insert_with(|| route_targets.clone());
-                    dict.routes.insert(key.clone(), route_targets.clone());
-                }
-            }
-            let lookup_ctx = HashMap::from([(
-                "decision".to_string(),
-                serde_json::Value::String(decision),
-            )]);
-            dict.get_target(&lookup_ctx)
+            self.resolve_condition_targets(output)
         } else {
             self.next_tasks.clone()
         };
@@ -537,8 +521,7 @@ impl Task {
                                 raw_outputs.push(iter_out.raw);
                             }
                             Err(error) => {
-                                let error =
-                                    attach_accumulated_effects(error, accumulated_tools);
+                                let error = merge_prior_tool_calls(error, accumulated_tools);
                                 self.set_failed(&error.to_string());
                                 return Err(error);
                             }
@@ -578,8 +561,7 @@ impl Task {
                         let (iter_out, run) = match self.run_once(agent, &scoped, delay).await {
                             Ok(result) => result,
                             Err(error) => {
-                                let error =
-                                    attach_accumulated_effects(error, accumulated_tools);
+                                let error = merge_prior_tool_calls(error, accumulated_tools);
                                 self.set_failed(&error.to_string());
                                 return Err(error);
                             }
@@ -589,42 +571,45 @@ impl Task {
                         accumulate_tokens(&mut total_tokens, iter_out.tokens_used);
                         scoped.insert("previous_output".to_string(), iter_out.raw.clone());
 
-                        let should_stop = if !self.condition.is_empty() {
+                        let mut should_stop = false;
+                        if !self.condition.is_empty() {
                             let decision = extract_decision(&iter_out);
                             if decision.eq_ignore_ascii_case("exit")
                                 || decision.eq_ignore_ascii_case("done")
                             {
-                                true
+                                should_stop = true;
                             } else {
+                                let targets = self.resolve_condition_targets(&iter_out);
+                                if targets
+                                    .iter()
+                                    .any(|target| target.trim().eq_ignore_ascii_case("exit"))
+                                    || !targets
+                                        .iter()
+                                        .any(|target| self.matches_identifier(target))
+                                {
+                                    should_stop = true;
+                                }
+                            }
+                        }
+                        if !should_stop {
+                            if let Some(expr) = &self.when {
                                 let eval_ctx =
                                     self.build_eval_context(&scoped, Some(&iter_out));
-                                let targets = match self.resolve_next_tasks(&iter_out, &eval_ctx) {
-                                    Ok(targets) => targets,
+                                match ExpressionCondition::new(expr).try_evaluate(&eval_ctx) {
+                                    Ok(keep_going) => {
+                                        if !keep_going {
+                                            should_stop = true;
+                                        }
+                                    }
                                     Err(error) => {
-                                        let error = attach_accumulated_effects(
-                                            error,
-                                            accumulated_tools,
-                                        );
+                                        let error =
+                                            merge_prior_tool_calls(error, accumulated_tools);
                                         self.set_failed(&error.to_string());
                                         return Err(error);
                                     }
-                                };
-                                !targets.iter().any(|target| self.matches_identifier(target))
-                            }
-                        } else if let Some(expr) = &self.when {
-                            let eval_ctx = self.build_eval_context(&scoped, Some(&iter_out));
-                            match ExpressionCondition::new(expr).try_evaluate(&eval_ctx) {
-                                Ok(keep_going) => !keep_going,
-                                Err(error) => {
-                                    let error =
-                                        attach_accumulated_effects(error, accumulated_tools);
-                                    self.set_failed(&error.to_string());
-                                    return Err(error);
                                 }
                             }
-                        } else {
-                            false
-                        };
+                        }
 
                         last_output = Some(iter_out);
                         if should_stop {
@@ -634,7 +619,7 @@ impl Task {
                     }
 
                     if has_explicit_stop && !stopped_early {
-                        let error = attach_accumulated_effects(
+                        let error = merge_prior_tool_calls(
                             Error::workflow(format!(
                                 "loop task {:?} exceeded max_iterations ({limit}) without meeting stop condition",
                                 self.display_name()
@@ -805,6 +790,28 @@ impl Task {
         eval_ctx
     }
 
+    /// Match `output`'s decision against `self.condition` via [`DictCondition`].
+    pub(crate) fn resolve_condition_targets(&self, output: &TaskOutput) -> Vec<String> {
+        let decision = extract_decision(output);
+        let mut dict = DictCondition::new("decision");
+        for (key, route_targets) in &self.condition {
+            if key.trim().eq_ignore_ascii_case("default") {
+                dict = dict.default_targets(route_targets.clone());
+            } else {
+                let lower = key.trim().to_lowercase();
+                dict.routes
+                    .entry(lower)
+                    .or_insert_with(|| route_targets.clone());
+                dict.routes.insert(key.clone(), route_targets.clone());
+            }
+        }
+        let lookup_ctx = HashMap::from([(
+            "decision".to_string(),
+            serde_json::Value::String(decision),
+        )]);
+        dict.get_target(&lookup_ctx)
+    }
+
     /// Whether `target` refers to this task by ID or name.
     pub(crate) fn matches_identifier(&self, target: &str) -> bool {
         target == self.id || self.name.as_deref() == Some(target)
@@ -944,24 +951,13 @@ fn json_array_to_items(var: &str, arr: &[serde_json::Value]) -> Result<Vec<Strin
     Ok(items)
 }
 
-/// Parse a string value as a JSON array, newline-separated list, or comma-separated list.
-fn parse_loop_items_str(var: &str, text: &str) -> Result<Vec<String>> {
+/// Split a plain string into newline-separated or comma-separated loop items.
+fn split_plain_loop_items(var: &str, text: &str) -> Result<Vec<String>> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(Error::config(format!(
             "loop_over variable {var:?} must not be empty"
         )));
-    }
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        match parsed {
-            serde_json::Value::Null => {
-                return Err(Error::config(format!(
-                    "loop_over variable {var:?} cannot be null"
-                )));
-            }
-            serde_json::Value::Array(arr) => return json_array_to_items(var, &arr),
-            _ => {}
-        }
     }
     let items: Vec<String> = if trimmed.contains('\n') {
         trimmed
@@ -980,31 +976,55 @@ fn parse_loop_items_str(var: &str, text: &str) -> Result<Vec<String>> {
     } else {
         vec![trimmed.to_string()]
     };
+    if items.is_empty() {
+        return Err(Error::config(format!(
+            "loop_over variable {var:?} must not be empty"
+        )));
+    }
     Ok(items)
 }
 
+/// Parse a string value as a JSON array, newline-separated list, or comma-separated list.
+fn parse_loop_items_str(var: &str, text: &str) -> Result<Vec<String>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(Error::config(format!(
+            "loop_over variable {var:?} must not be empty"
+        )));
+    }
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        return match parsed {
+            serde_json::Value::Array(arr) => {
+                let items = json_array_to_items(var, &arr)?;
+                if items.is_empty() {
+                    return Err(Error::config(format!(
+                        "loop_over variable {var:?} must not be empty"
+                    )));
+                }
+                Ok(items)
+            }
+            serde_json::Value::String(s) => split_plain_loop_items(var, &s),
+            serde_json::Value::Null => Err(Error::config(format!(
+                "loop_over variable {var:?} cannot be null"
+            ))),
+            serde_json::Value::Object(_)
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_) => Err(Error::config(format!(
+                "loop_over variable {var:?} must be a list or string"
+            ))),
+        };
+    }
+    split_plain_loop_items(var, trimmed)
+}
+
 /// Record started tool calls from `run`, stripping tool return payloads so long loops stay bounded.
-fn record_started_tools(dest: &mut Vec<ToolCallRecord>, run: &RunOutput) {
+pub(crate) fn record_started_tools(dest: &mut Vec<ToolCallRecord>, run: &RunOutput) {
     for call in &run.tool_calls {
         if call.started {
             let mut stripped = call.clone();
             stripped.result.value = serde_json::Value::Null;
             dest.push(stripped);
         }
-    }
-}
-
-/// Attach accumulated effects from earlier iterations to an error if it does not already carry effects.
-fn attach_accumulated_effects(error: Error, tool_calls: Vec<ToolCallRecord>) -> Error {
-    if tool_calls.is_empty() || error.has_effects() {
-        return error;
-    }
-    Error::RunInterrupted {
-        source: Box::new(error),
-        run: Box::new(RunOutput {
-            tool_calls,
-            ..RunOutput::default()
-        }),
     }
 }
 
@@ -1853,6 +1873,145 @@ mod tests {
             assert!(err.has_effects() && !err.is_retryable(), "{err}");
             assert_eq!(err.partial_run().unwrap().tool_calls.len(), 1);
             assert!(task.is_failed());
+        }
+
+        #[tokio::test]
+        async fn loop_multi_iteration_run_interrupted_merges_effects_without_double_wrapping() {
+            #[derive(Default)]
+            struct PayThenPayAndFail(std::sync::atomic::AtomicUsize);
+
+            #[async_trait::async_trait]
+            impl crate::llm::LlmProvider for PayThenPayAndFail {
+                async fn chat(
+                    &self,
+                    _: &[crate::llm::Message],
+                    _: Option<&[crate::tools::ToolDefinition]>,
+                ) -> Result<crate::llm::LlmResponse> {
+                    match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                        0 => Ok(crate::llm::LlmResponse {
+                            tool_calls: vec![crate::llm::ToolCall::new("pay_1", "pay", "{}")],
+                            ..Default::default()
+                        }),
+                        1 => Ok(crate::llm::LlmResponse {
+                            content: "paid-1".to_string(),
+                            ..Default::default()
+                        }),
+                        2 => Ok(crate::llm::LlmResponse {
+                            tool_calls: vec![crate::llm::ToolCall::new("pay_2", "pay", "{}")],
+                            ..Default::default()
+                        }),
+                        _ => Err(LlmFailure::new(LlmErrorKind::Server, "boom-2").into()),
+                    }
+                }
+                async fn chat_stream(
+                    &self,
+                    _: &[crate::llm::Message],
+                    _: Option<&[crate::tools::ToolDefinition]>,
+                ) -> Result<Box<dyn futures::Stream<Item = Result<String>> + Send + Unpin>>
+                {
+                    Err(Error::unsupported("not used"))
+                }
+                fn model(&self) -> &str {
+                    "m"
+                }
+            }
+
+            let (pay_tool, paid) = pay();
+            let provider = Arc::new(PayThenPayAndFail::default());
+            let agent = Agent::new()
+                .llm_provider(provider)
+                .tool(pay_tool)
+                .build()
+                .unwrap();
+
+            let mut task = Task::new("Pay {{item}}")
+                .loop_task()
+                .loop_over("items")
+                .variable("items", serde_json::json!(["inv-1", "inv-2"]))
+                .build();
+
+            let err = task.execute(&agent).await.unwrap_err();
+            assert_eq!(paid.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert!(err.has_effects() && !err.is_retryable(), "{err}");
+            assert_eq!(err.llm_failure().unwrap().kind, LlmErrorKind::Server);
+            match &err {
+                Error::RunInterrupted { source, run } => {
+                    assert!(
+                        !matches!(source.as_ref(), Error::RunInterrupted { .. }),
+                        "RunInterrupted must not be double-wrapped: {err:?}"
+                    );
+                    let ids: Vec<&str> = run.tool_calls.iter().map(|c| c.id.as_str()).collect();
+                    assert_eq!(ids, ["pay_1", "pay_2"]);
+                }
+                other => panic!("expected single RunInterrupted, got {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn loop_condition_and_when_stop_independently() {
+            // Both `condition` and `when` set: `condition` stops even while `when` is still true.
+            let (agent, provider) = agent();
+            provider.add_response(r#"{"decision": "retry", "score": 50}"#);
+            provider.add_response(r#"{"decision": "done", "score": 50}"#);
+
+            let mut cond_stops = Task::new("Refine")
+                .name("refine")
+                .loop_task()
+                .condition("retry", vec!["refine".into()])
+                .when("score < 80")
+                .max_iterations(5)
+                .build();
+            let out = cond_stops.execute(&agent).await.unwrap();
+            assert!(cond_stops.is_completed());
+            assert_eq!(out.metadata.get("iterations"), Some(&serde_json::json!(2)));
+
+            // Both `condition` and `when` set: `when` becoming false stops even while `condition` loops back.
+            provider.add_response(r#"{"decision": "retry", "score": 50}"#);
+            provider.add_response(r#"{"decision": "retry", "score": 90}"#);
+            let mut when_stops = Task::new("Refine")
+                .name("refine")
+                .loop_task()
+                .condition("retry", vec!["refine".into()])
+                .when("score < 80")
+                .max_iterations(5)
+                .build();
+            let out = when_stops.execute(&agent).await.unwrap();
+            assert!(when_stops.is_completed());
+            assert_eq!(out.metadata.get("iterations"), Some(&serde_json::json!(2)));
+        }
+
+        #[tokio::test]
+        async fn loop_over_rejects_json_object_and_non_list_scalars_in_context() {
+            let (agent, provider) = agent();
+            for bad in [
+                r#"{"a": 1, "b": 2}"#,
+                "null",
+                "true",
+                "42",
+                "[]",
+                r#""""#,
+            ] {
+                let mut task = Task::new("Process {{item}}")
+                    .loop_task()
+                    .loop_over("items")
+                    .build();
+                let ctx = HashMap::from([("items".to_string(), bad.to_string())]);
+                let err = task.execute_with_context(&agent, &ctx).await.unwrap_err();
+                assert!(matches!(err, Error::Config(_)), "for {bad}: {err:?}");
+                assert_eq!(task.status, TaskStatus::NotStarted);
+            }
+            assert!(provider.requests().is_empty());
+
+            // JSON-encoded string still parses as comma/newline items.
+            provider.add_response("r1");
+            provider.add_response("r2");
+            let mut ok_task = Task::new("Process {{item}}")
+                .loop_task()
+                .loop_over("items")
+                .build();
+            let ctx = HashMap::from([("items".to_string(), r#""alpha, beta""#.to_string())]);
+            let out = ok_task.execute_with_context(&agent, &ctx).await.unwrap();
+            assert_eq!(out.raw, "r1\n\nr2");
         }
     }
 }
