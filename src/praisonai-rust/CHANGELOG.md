@@ -4,6 +4,7 @@ For the crates `praisonai`, `praisonai-derive` and `praisonai-cli`.
 
 ## Unreleased
 
+- **Breaking:** `Error::Yaml` now wraps `String` (with `Error::yaml(...)`) instead of `serde_yaml::Error`, and the YAML backend moved from deprecated `serde_yaml` (`unsafe-libyaml`) to pure-Rust `serde-saphyr` (YAML 1.2 with alias-bomb DoS budgets and snippet-free error formatting).
 - **Breaking:** `PRAISON_COLORS` and the preset statics in `praisonai::presets` (plus `PARITY_AUTONOMY_PRESETS`) now use `std::sync::LazyLock` instead of `once_cell::sync::Lazy`, removing `once_cell` from direct dependencies. Regular deref access is unchanged.
 
 ## 0.6.0

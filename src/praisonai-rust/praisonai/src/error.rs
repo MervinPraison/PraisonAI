@@ -248,7 +248,7 @@ pub enum Error {
 
     /// YAML parsing errors
     #[error("YAML error: {0}")]
-    Yaml(#[from] serde_yaml::Error),
+    Yaml(String),
 
     /// HTTP request errors
     #[error("HTTP error: {0}")]
@@ -291,6 +291,11 @@ impl Error {
     /// Create a workflow error
     pub fn workflow(msg: impl Into<String>) -> Self {
         Self::Workflow(msg.into())
+    }
+
+    /// Create a YAML error
+    pub fn yaml(msg: impl Into<String>) -> Self {
+        Self::Yaml(msg.into())
     }
 
     /// Create a config error

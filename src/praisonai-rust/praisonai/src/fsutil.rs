@@ -37,6 +37,17 @@ pub(crate) fn read_text_file(path: &Path, max_bytes: u64) -> io::Result<String> 
     })
 }
 
+/// Parse YAML without quoting source lines in error messages (lines may hold
+/// secrets such as API keys).
+pub(crate) fn parse_yaml<T: serde::de::DeserializeOwned>(
+    input: &str,
+) -> std::result::Result<T, serde_saphyr::Error> {
+    let mut options = serde_saphyr::Options::default();
+    options.with_snippet = false;
+    options.strict_booleans = true;
+    serde_saphyr::from_str_with_options(input, options)
+}
+
 /// A directory under the system temp dir that is removed when dropped.
 #[cfg(test)]
 pub(crate) struct TempDir(pub(crate) std::path::PathBuf);
@@ -86,5 +97,40 @@ mod tests {
         }
         let exact = dir.write("exact", "\u{feff}1234567");
         assert_eq!(read_text_file(&exact, 10).unwrap(), "1234567");
+    }
+
+    #[test]
+    fn parse_yaml_hides_source_snippets_and_rejects_alias_bombs() {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Config {
+            #[allow(dead_code)]
+            name: String,
+        }
+        let err = parse_yaml::<Config>("name: ok\napi_key: super-secret-token\n")
+            .err()
+            .expect("unknown field must fail")
+            .to_string();
+        assert!(err.contains("api_key"), "{err}");
+        assert!(!err.contains("super-secret-token"), "{err}");
+
+        // Billion-laughs style alias expansion must be stopped by budget.
+        let bomb = "a: &a [x, x, x, x, x, x, x, x, x, x]\n\
+                    b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\n\
+                    c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\n\
+                    d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]\n\
+                    e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]\n\
+                    f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e, *e]\n";
+        assert!(parse_yaml::<serde_json::Value>(bomb).is_err());
+
+        let wrapped = crate::Error::yaml("bad yaml");
+        assert_eq!(wrapped.to_string(), "YAML error: bad yaml");
+
+        // YAML 1.2 strict booleans: `y`/`no`/`on`/`off` stay strings (no Norway problem).
+        let vals: serde_json::Value = parse_yaml("[y, n, yes, no, on, off, true, false]").unwrap();
+        assert_eq!(
+            vals,
+            serde_json::json!(["y", "n", "yes", "no", "on", "off", true, false])
+        );
     }
 }
