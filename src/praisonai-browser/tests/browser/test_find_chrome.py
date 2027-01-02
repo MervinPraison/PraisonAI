@@ -31,23 +31,26 @@ LOCAL_APP_DATA = r"%LocalAppData%\Google\Chrome\Application\chrome.exe"
 # (system, existing fixed files, programs in PATH, expected choice)
 CHOICES = {
     "linux-path": ("Linux", [], {"google-chrome": "/opt/google-chrome"}, "/opt/google-chrome"),
-    "linux-chrome-before-chromium-browser": (
+    "linux-chromium-before-chrome": (
         "Linux",
         [],
-        {"google-chrome": "/opt/google-chrome", "chromium-browser": "/opt/chromium-browser"},
-        "/opt/google-chrome",
+        {"google-chrome": "/opt/google-chrome", "chromium": "/opt/chromium"},
+        "/opt/chromium",
     ),
-    "linux-chromium-before-chromium-browser": (
+    "linux-chromium-browser-first": (
         "Linux",
         [],
         {"chromium": "/opt/chromium", "chromium-browser": "/opt/chromium-browser"},
-        "/opt/chromium",
+        "/opt/chromium-browser",
     ),
     "linux-path-before-fixed": (
         "Linux", ["/usr/bin/google-chrome"], {"chromium": "/opt/chromium"}, "/opt/chromium"
     ),
     "linux-fixed": ("Linux", ["/usr/bin/google-chrome"], {}, "/usr/bin/google-chrome"),
     "linux-snap": ("Linux", ["/snap/bin/chromium"], {}, "/snap/bin/chromium"),
+    "linux-fixed-chromium-before-chrome": (
+        "Linux", ["/usr/bin/google-chrome", "/usr/bin/chromium"], {}, "/usr/bin/chromium"
+    ),
     "linux-none": ("Linux", [], {}, None),
     "mac-testing-before-chrome": ("Darwin", [CHROME, CFT], {}, CFT),
     "mac-chromium-before-chrome": ("Darwin", [CHROME, CHROMIUM], {}, CHROMIUM),
@@ -55,11 +58,18 @@ CHOICES = {
     "mac-testing-before-path": ("Darwin", [CFT], {"chromium": "/opt/chromium"}, CFT),
     "windows-program-files": ("Windows", [PROGRAM_FILES], {}, PROGRAM_FILES),
     "windows-local-app-data": ("Windows", [LOCAL_APP_DATA], {}, LOCAL_APP_DATA),
-    "windows-fixed-before-path": (
-        "Windows", [PROGRAM_FILES], {"chrome": "/opt/chrome.exe"}, PROGRAM_FILES
-    ),
     "windows-unset-variable": ("Windows", [PROGRAM_FILES_X86], {}, None),
 }
+
+
+# With branded Chrome installed, what each caller picks when PATH has another browser.
+PATH_BESIDE_CHROME = [
+    ("Darwin", CHROME, "chromium"),
+    ("Darwin", CHROME, "chromium-browser"),
+    ("Darwin", CHROME, "chrome"),
+    ("Windows", PROGRAM_FILES, "chromium"),
+    ("Windows", PROGRAM_FILES, "chrome"),
+]
 
 
 def add_extension(base: Path) -> str:
@@ -165,13 +175,33 @@ def test_chrome_choice(case, command, places, started, monkeypatch):
     assert command(started) == fill(expected)
 
 
+@pytest.mark.parametrize(("system", "installed", "name"), PATH_BESIDE_CHROME)
+def test_only_the_launcher_takes_path_before_branded_chrome(
+    system, installed, name, places, started, monkeypatch
+):
+    add_extension(places["home"])
+    fill = install(monkeypatch, system, [installed], {name: "/opt/" + name})
+
+    assert from_launcher(started) == "/opt/" + name
+    assert from_launch_command(started) == fill(installed)
+    started.clear()
+    assert from_benchmark(started) == fill(installed)
+
+
+def test_launcher_keeps_chromium_over_a_stable_only_name_in_path(places, monkeypatch):
+    install(monkeypatch, "Linux", ["/usr/bin/chromium"], {"google-chrome-stable": "/opt/stable"})
+
+    assert launcher.find_chrome_executable() == "/usr/bin/chromium"
+
+
 COMMANDS = [from_launcher, from_launch_command, from_benchmark]
-LINUX_NAMES = ["google-chrome", "google-chrome-stable", "chrome", "chromium", "chromium-browser"]
-LAUNCHER_NAMES = ["google-chrome", "chrome", "chromium", "chromium-browser"]
+LINUX_NAMES = ["chromium-browser", "chromium", "chrome", "google-chrome", "google-chrome-stable"]
+LAUNCHER_NAMES = ["chromium-browser", "chromium", "chrome", "google-chrome"]
 
 
 @pytest.mark.parametrize(("system", "command", "names"), [
-    *[("Linux", command, LINUX_NAMES) for command in COMMANDS],
+    ("Linux", from_launcher, LAUNCHER_NAMES),
+    *[("Linux", command, LINUX_NAMES) for command in (from_launch_command, from_benchmark)],
     *[(system, from_launcher, LAUNCHER_NAMES) for system in ("Darwin", "Windows")],
     *[(system, command, []) for system in ("Darwin", "Windows")
       for command in (from_launch_command, from_benchmark)],

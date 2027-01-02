@@ -17,17 +17,18 @@ from typing import Optional
 
 logger = logging.getLogger("praisonai.browser.launcher")
 
-_PROGRAM_NAMES = ("google-chrome", "google-chrome-stable", "chrome", "chromium", "chromium-browser")
+# Chromium first: branded Chrome ignores --load-extension since version 137.
+_PROGRAM_NAMES = ("chromium-browser", "chromium", "chrome", "google-chrome", "google-chrome-stable")
 
 
 def find_chrome_executable() -> Optional[str]:
-    """Find a Chrome or Chromium program; on macOS one that still takes --load-extension first."""
-    # BrowserLauncher also looks in PATH on macOS and Windows, for these names.
-    return _find_chrome(("google-chrome", "chrome", "chromium", "chromium-browser"))
+    """Find a Chromium or Chrome program, preferring one that still takes --load-extension."""
+    # BrowserLauncher looks up four of the names, in PATH on macOS and Windows too.
+    return _find_chrome(_PROGRAM_NAMES[:4], desktop_path=True)
 
 
-def _find_chrome(desktop_names: tuple = ()) -> Optional[str]:
-    """Linux searches PATH; macOS and Windows search it only for ``desktop_names``."""
+def _find_chrome(names: tuple = _PROGRAM_NAMES, desktop_path: bool = False) -> Optional[str]:
+    """Search for ``names`` in PATH: on Linux, and on macOS and Windows if ``desktop_path``."""
     system = platform.system()
     
     if system == "Darwin":  # macOS
@@ -54,18 +55,20 @@ def _find_chrome(desktop_names: tuple = ()) -> Optional[str]:
         fixed = [path for path in fixed if not path.startswith("%")]
     else:  # Linux
         fixed = [
+            "/usr/bin/chromium-browser",
+            "/usr/bin/chromium",
+            "/snap/bin/chromium",
             "/usr/bin/google-chrome",
             "/usr/bin/google-chrome-stable",
-            "/usr/bin/chromium",
-            "/usr/bin/chromium-browser",
-            "/snap/bin/chromium",
         ]
 
-    desktop = system in ("Darwin", "Windows")
-    names = desktop_names if desktop else _PROGRAM_NAMES
-    found = [path for path in map(shutil.which, names) if path]
-    # Linux trusts PATH first; elsewhere the fixed places keep their preference.
-    candidates = [*fixed, *found] if desktop else [*found, *fixed]
+    search_path = desktop_path or system not in ("Darwin", "Windows")
+    found = [path for path in map(shutil.which, names if search_path else ()) if path]
+    if system == "Darwin":
+        # PATH goes after Chrome for Testing and Chromium, but before branded Chrome.
+        candidates = [*fixed[:3], *found, *fixed[3:]]
+    else:
+        candidates = [*found, *fixed]
     return next((c for c in candidates if os.path.exists(c)), None)
 
 
