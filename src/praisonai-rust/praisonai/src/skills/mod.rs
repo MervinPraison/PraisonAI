@@ -371,7 +371,7 @@ fn parse_skill(content: &str) -> Result<SkillProperties, ParseError> {
     }
 
     let mut skill: SkillProperties = crate::fsutil::parse_yaml(&yaml).map_err(|e| ParseError {
-        message: e.to_string(),
+        message: crate::fsutil::yaml_error_message(&e),
         line: e.location().and_then(|l| usize::try_from(l.line()).ok()),
     })?;
     skill.name = skill.name.trim().to_string();

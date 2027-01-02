@@ -146,8 +146,10 @@ impl WorkflowYaml {
         let mut options = serde_saphyr::Options::default();
         options.with_snippet = false;
         options.strict_booleans = true;
+        options.leading_zero_numbers_as_strings = true;
         options.duplicate_keys = serde_saphyr::DuplicateKeyPolicy::PassThrough;
-        let workflow: Self = serde_saphyr::from_str_with_options(content, options)?;
+        let workflow: Self = serde_saphyr::from_str_with_options(content, options)
+            .map_err(|e| anyhow::anyhow!("{}", e.render_with_formatter(&serde_saphyr::UserMessageFormatter)))?;
         anyhow::ensure!(!workflow.agents.is_empty(), "`agents` is empty");
         Ok(workflow)
     }

@@ -434,7 +434,8 @@ fn read_config_file(path: &Path) -> Result<Value> {
             invalid(format!("line {line}: {}", e.message()))
         })?
     } else {
-        crate::fsutil::parse_yaml(&text).map_err(|e| invalid(e.to_string()))?
+        crate::fsutil::parse_yaml_last_wins(&text)
+            .map_err(|e| invalid(crate::fsutil::yaml_error_message(&e)))?
     };
     match parsed {
         Value::Object(_) => Ok(parsed),
