@@ -1657,3 +1657,147 @@ async fn all_controls_together_on_overlapping_runs() {
         assert_eq!(turn[4].content, format!("paid order {order} with [X]"));
     }
 }
+
+#[tokio::test]
+async fn buffered_stream_with_controls_uses_streaming_provider_path() {
+    use praisonai::{LlmEvent, LlmEventStream, LlmRequest};
+
+    struct RecordingStreamProvider {
+        respond_calls: AtomicUsize,
+        stream_calls: AtomicUsize,
+        replies: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for RecordingStreamProvider {
+        fn model(&self) -> &str {
+            "recording-stream"
+        }
+        async fn chat(
+            &self,
+            _messages: &[Message],
+            _tools: Option<&[ToolDefinition]>,
+        ) -> praisonai::Result<LlmResponse> {
+            self.respond_calls.fetch_add(1, Ordering::SeqCst);
+            let content = self.replies.lock().unwrap().remove(0);
+            Ok(LlmResponse {
+                content,
+                finish_reason: Some("stop".into()),
+                ..Default::default()
+            })
+        }
+        async fn chat_stream(
+            &self,
+            _messages: &[Message],
+            _tools: Option<&[ToolDefinition]>,
+        ) -> praisonai::Result<Box<dyn futures::Stream<Item = praisonai::Result<String>> + Send + Unpin>>
+        {
+            unreachable!("agent uses respond_events")
+        }
+        async fn respond_events(
+            &self,
+            _request: LlmRequest<'_>,
+        ) -> praisonai::Result<LlmEventStream> {
+            self.stream_calls.fetch_add(1, Ordering::SeqCst);
+            let content = self.replies.lock().unwrap().remove(0);
+            let half = content.len() / 2;
+            let (first, second) = (content[..half].to_string(), content[half..].to_string());
+            let reply = LlmResponse {
+                content,
+                finish_reason: Some("stop".into()),
+                ..Default::default()
+            };
+            let events = vec![
+                Ok(LlmEvent::TextDelta(first)),
+                Ok(LlmEvent::TextDelta(second)),
+                Ok(LlmEvent::Completed(reply)),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    let provider = Arc::new(RecordingStreamProvider {
+        respond_calls: AtomicUsize::new(0),
+        stream_calls: AtomicUsize::new(0),
+        replies: Mutex::new(vec!["bad".into(), "zebra safe answer".into()]),
+    });
+    let retry = at_least(5, on_failure(GuardrailAction::Retry).max_retries(1));
+    let agent = Agent::new()
+        .llm_provider(provider.clone())
+        .policy(policy([redact("zebra")]))
+        .output_guardrails(retry)
+        .build()
+        .unwrap();
+
+    let (texts, outcome) = streamed(&agent, "go").await;
+    assert_eq!(texts, ["[X] safe answer"]);
+    assert_eq!(outcome.unwrap(), "[X] safe answer");
+    assert_eq!(provider.stream_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(provider.respond_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn before_llm_rewrite_and_shrink_tracks_turn_within_bounds() {
+    // Hook rewrites the current question AND shrinks messages below the original
+    // `turn` offset (e.g., dropping retry tail messages), AND a second variant
+    // drops older messages while appending a trailing system reminder.
+    type Edit = fn(&mut Vec<Value>);
+    let cases: [Edit; 2] = [
+        |messages| {
+            // Keep only system + rewritten current user question (shrinks len to 2
+            // even on a retry where `turn` was 3).
+            let system = messages[0].clone();
+            messages.clear();
+            messages.push(system);
+            messages.push(json!(Message::user("[redacted question]")));
+        },
+        |messages| {
+            // Drop older turn, rewrite question, and append a trailing system note.
+            if messages.len() > 3 {
+                messages.drain(1..3);
+            }
+            for message in messages.iter_mut() {
+                if message["role"] == "user"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("secret"))
+                {
+                    message["content"] = json!("[redacted question]");
+                }
+            }
+            messages.push(json!(Message::system("Be concise")));
+        },
+    ];
+
+    for edit in cases {
+        let long = "word ".repeat(200);
+        let llm = mock(&["old reply", &long, "short"]);
+        let chain = GuardrailChain::new()
+            .add(LengthGuardrail::new().max(100))
+            .config(on_failure(GuardrailAction::Retry));
+        let edited = hook(HookEvent::BeforeLlm, move |input| {
+            let mut messages = input.extra[MESSAGES].as_array().unwrap().clone();
+            edit(&mut messages);
+            change(MESSAGES, json!(messages))
+        });
+        let agent = agent(&llm)
+            .hooks(edited)
+            .output_guardrails(chain)
+            .context_config(
+                ContextConfig::new()
+                    .max_tokens(300)
+                    .output_reserve_pct(0.0),
+            )
+            .build()
+            .unwrap();
+        agent.chat("earlier turn").await.unwrap();
+        let answer = agent.chat("my secret prompt").await.unwrap();
+        assert_eq!(answer, "short");
+        let last = llm.requests().pop().unwrap();
+        assert!(
+            last.iter()
+                .any(|m| m.role == Role::User && m.content == "[redacted question]"),
+            "{last:?}"
+        );
+    }
+}

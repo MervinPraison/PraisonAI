@@ -664,6 +664,11 @@ impl Task {
         if self.max_iterations == Some(0) {
             return Err(Error::config("task max_iterations must be at least 1"));
         }
+        if (self.then_task.is_some() || self.else_task.is_some()) && self.when.is_none() {
+            return Err(Error::config(
+                "task sets then_task or else_task without a `when` condition",
+            ));
+        }
         if let Some(expr) = &self.when {
             ExpressionCondition::new(expr).validate()?;
         }
@@ -2012,6 +2017,25 @@ mod tests {
             let ctx = HashMap::from([("items".to_string(), r#""alpha, beta""#.to_string())]);
             let out = ok_task.execute_with_context(&agent, &ctx).await.unwrap();
             assert_eq!(out.raw, "r1\n\nr2");
+        }
+
+        #[tokio::test]
+        async fn then_or_else_task_without_when_fails_fast_with_config_error() {
+            let (agent, provider) = agent();
+            for mut task in [
+                Task::new("Step").then_task("next").build(),
+                Task::new("Step").else_task("fallback").build(),
+                Task::new("Step")
+                    .then_task("next")
+                    .else_task("fallback")
+                    .build(),
+            ] {
+                let err = task.execute(&agent).await.unwrap_err();
+                assert!(matches!(err, Error::Config(_)), "{err:?}");
+                assert!(err.to_string().contains("when"), "{err}");
+                assert_eq!(task.status, TaskStatus::NotStarted);
+            }
+            assert!(provider.requests().is_empty());
         }
     }
 }

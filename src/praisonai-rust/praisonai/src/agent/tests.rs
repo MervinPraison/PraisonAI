@@ -1154,3 +1154,144 @@ async fn session_store_commit_cancellation_and_clear_memory_invariants() {
     assert!(d.clear_memory().await.is_err());
     assert_eq!(d.history().await.unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn history_and_bound_handoff_load_persisted_session_before_first_turn() {
+    use crate::handoff::{ContextPolicy, Handoff, HandoffConfig};
+    use crate::hooks::{HookEvent, HookRegistry, HookResult};
+    use crate::session::{InMemorySessionStore, SessionStore};
+    use std::sync::Mutex as StdMutex;
+
+    let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    let first = agent(&Script::new([text("Remembered violet.")]))
+        .name("source")
+        .session_id("resumed-before-turn-1")
+        .session_store(Arc::clone(&store))
+        .build()
+        .unwrap();
+    assert_eq!(
+        first.chat("My favorite color is violet.").await.unwrap(),
+        "Remembered violet."
+    );
+
+    let events = Arc::new(StdMutex::new(Vec::<HookEvent>::new()));
+    let mut hooks = HookRegistry::new();
+    for event in [HookEvent::SessionStart, HookEvent::BeforeAgent] {
+        let seen = Arc::clone(&events);
+        hooks.add_hook(event, move |_| {
+            seen.lock().unwrap().push(event);
+            HookResult::allow()
+        });
+    }
+
+    // Fresh agent on the same session: history() before any chat sees persisted messages.
+    let resumed = agent(&Script::new([text("Still violet.")]))
+        .name("source")
+        .session_id("resumed-before-turn-1")
+        .session_store(Arc::clone(&store))
+        .hooks(Arc::new(hooks))
+        .build()
+        .unwrap();
+    let history = resumed.history().await.unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history[0].content.contains("violet"));
+    assert!(history[1].content.contains("Remembered violet."));
+
+    // BoundHandoff::prompt() also sees persisted history before turn 1.
+    let target_provider = Script::new([text("Handled with context.")]);
+    let target = Arc::new(
+        agent(&target_provider)
+            .name("specialist")
+            .build()
+            .unwrap(),
+    );
+    let handoff = Handoff::new("specialist")
+        .config(HandoffConfig::new().context_policy(ContextPolicy::Full))
+        .bind(target)
+        .unwrap();
+    let result = handoff.execute(&resumed, "Help the user").await.unwrap();
+    assert!(result.success);
+    let target_prompt = target_provider.request(0);
+    assert!(
+        target_prompt
+            .iter()
+            .any(|m| m.content.contains("My favorite color is violet.")),
+        "{target_prompt:?}"
+    );
+
+    // First chat on `resumed` still fires SessionStart before BeforeAgent.
+    assert_eq!(resumed.chat("Confirm?").await.unwrap(), "Still violet.");
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![HookEvent::SessionStart, HookEvent::BeforeAgent]
+    );
+}
+
+#[test]
+fn clear_memory_and_history_do_not_panic_outside_tokio_runtime() {
+    use crate::session::{InMemorySessionStore, SessionData, SessionMessage, SessionStore};
+
+    let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    let mut data = SessionData::new("outside-tokio");
+    data.add_message(SessionMessage::user("persisted question"));
+    data.add_message(SessionMessage::assistant("persisted answer"));
+    store.save(&data).unwrap();
+
+    let a = agent(&Script::new([]))
+        .session_id("outside-tokio")
+        .session_store(Arc::clone(&store))
+        .build()
+        .unwrap();
+
+    let history = futures::executor::block_on(a.history()).unwrap();
+    assert_eq!(history.len(), 2);
+    futures::executor::block_on(a.clear_memory()).unwrap();
+    assert!(store.load("outside-tokio").unwrap().messages.is_empty());
+    assert!(futures::executor::block_on(a.history()).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn commit_memory_failure_does_not_write_to_session_store() {
+    use crate::config::MemoryConfig;
+    use crate::memory::{Memory, MemoryAdapter};
+    use crate::session::{InMemorySessionStore, SessionStore};
+
+    struct FailingStoreTurnMemory;
+
+    #[async_trait::async_trait]
+    impl MemoryAdapter for FailingStoreTurnMemory {
+        async fn store_short_term(&mut self, _message: Message) -> Result<()> {
+            Err(Error::memory("simulated memory write failure"))
+        }
+        async fn store_turn(&mut self, _messages: Vec<Message>) -> Result<()> {
+            Err(Error::memory("simulated memory write failure"))
+        }
+        async fn search_short_term(&self, _query: &str, _limit: usize) -> Result<Vec<Message>> {
+            Ok(Vec::new())
+        }
+        async fn get_short_term(&self) -> Result<Vec<Message>> {
+            Ok(Vec::new())
+        }
+        async fn clear_short_term(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    let a = agent(&Script::new([text("reply")]))
+        .session_id("no-split-brain")
+        .session_store(Arc::clone(&store))
+        .with_memory(Memory::new(FailingStoreTurnMemory, MemoryConfig::default()))
+        .build()
+        .unwrap();
+
+    let err = a.chat("hello").await.unwrap_err();
+    assert!(
+        err.to_string().contains("simulated memory write failure"),
+        "{err}"
+    );
+    assert!(
+        !store.exists("no-split-brain"),
+        "failing memory commit must not persist to session store"
+    );
+}
