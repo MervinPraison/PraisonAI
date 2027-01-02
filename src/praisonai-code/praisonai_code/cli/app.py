@@ -456,7 +456,7 @@ class LazyCommandGroup(TyperGroup):
         commands.update(["standardise", "standardize"])
 
         # ``app`` is wrapper-resident (C8.2); keep it advertised only with the
-        # wrapper, since its standalone fallback is a different command.
+        # wrapper, since its standalone fallback only prints the install hint.
         if wrapper_available():
             commands.add("app")
         
@@ -691,103 +691,19 @@ class LazyCommandGroup(TyperGroup):
             with REST and WebSocket endpoints.
             """
             from rich.console import Console
+            from praisonai_code._wrapper_bridge import get_wrapper_attr
             console = Console()
-            
             try:
-                from praisonai_code._wrapper_bridge import get_wrapper_attr
-                AgentOS = get_wrapper_attr("praisonai", "AgentOS")
-                from praisonaiagents import AgentOSConfig
-            except ImportError as e:
-                console.print(f"[red]Error importing AgentOS: {e}[/red]")
-                console.print("[yellow]Install with: pip install 'praisonai\\[api]'[/yellow]")
-                raise typer.Abort()
-            
-            # Load agents from config file if provided
-            agents = []
-            if config:
-                agents = self._load_agents_from_config_file(config, console)
-            
-            # Create config
-            app_config = AgentOSConfig(
-                name=name,
-                host=host,
-                port=port,
-                reload=reload,
-                debug=debug,
-            )
-            
-            # Create and start app
-            console.print(f"\n[bold green]🚀 Starting {name}[/bold green]")
-            console.print(f"[dim]Host: {host}:{port}[/dim]")
-            if agents:
-                console.print(f"[dim]Agents: {len(agents)}[/dim]")
-            if reload:
-                console.print("[yellow]Auto-reload enabled (development mode)[/yellow]")
-            console.print()
-            
-            try:
-                agent_app = AgentOS(
-                    name=name,
-                    agents=agents,
-                    config=app_config,
-                )
-                agent_app.serve()
-            except ImportError as e:
-                console.print(f"[red]Missing dependency: {e}[/red]")
-                console.print("[yellow]Install with: pip install 'praisonai\\[api]'[/yellow]")
-                raise typer.Abort()
-            except Exception as e:
-                console.print(f"[red]Error starting server: {e}[/red]")
-                raise typer.Abort()
-        
-        # Bind the helper method to the function for later use
-        app_cmd._load_agents_from_config_file = self._load_agents_from_config_file
+                get_wrapper_attr("praisonai", "AgentOS")
+                reason = "the wrapper's app command cannot be loaded"
+            except (ImportError, AttributeError) as e:
+                reason = e
+            console.print(f"[red]Error importing AgentOS: {reason}[/red]")
+            console.print("[yellow]Install with: pip install 'praisonai\\[api]'[/yellow]")
+            raise typer.Abort()
         
         # Return the click.Command object (not the raw function)
         return typer_get_command(app_group)
-    
-    def _load_agents_from_config_file(self, config_path: str, console) -> list:
-        """Load agents from a YAML config file."""
-        import yaml
-        
-        try:
-            from praisonaiagents.utils.text_file import open_text
-            with open_text(config_path) as f:
-                config_data = yaml.safe_load(f)
-        except Exception as e:
-            console.print(f"[red]Error loading config: {e}[/red]")
-            return []
-        
-        if not config_data:
-            return []
-        
-        agents = []
-        
-        # Try to load agents from config
-        agents_config = config_data.get('agents', [])
-        if not agents_config and 'agent' in config_data:
-            agents_config = [config_data['agent']]
-        
-        if agents_config:
-            try:
-                from praisonaiagents import Agent
-                from .features._approval_bridge import attach_file_permissions
-                
-                for agent_data in agents_config:
-                    if isinstance(agent_data, dict):
-                        agent = Agent(
-                            name=agent_data.get('name', 'Agent'),
-                            role=agent_data.get('role'),
-                            instructions=agent_data.get('instructions', agent_data.get('goal', '')),
-                            llm=agent_data.get('llm'),
-                        )
-                        attach_file_permissions(agent, agent_data, config_data)
-                        agents.append(agent)
-                        console.print(f"[green]✓ Loaded agent: {agent.name}[/green]")
-            except Exception as e:
-                console.print(f"[yellow]Warning: Could not load agents from config: {e}[/yellow]")
-        
-        return agents
 
 
 # Create main Typer app with lazy loading group

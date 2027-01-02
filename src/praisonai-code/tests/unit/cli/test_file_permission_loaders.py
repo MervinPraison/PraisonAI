@@ -55,14 +55,10 @@ def test_job_and_hybrid_agent_steps_run_under_the_rules_of_the_file(ran, monkeyp
     assert len(ran) == 2
 
 
-def test_the_gateway_and_app_agents_have_the_rules_of_their_file(tmp_path):
-    from rich.console import Console
-
+def test_the_gateway_agents_have_the_rules_of_their_file(tmp_path):
     serve = importlib.import_module("praisonai_code.cli.commands.serve")
-    app = importlib.import_module("praisonai_code.cli.app")
     path = write(tmp_path / "a.yaml", {"permissions": DENY, "agents": [{"name": "A", "instructions": "i"}]})
     assert [rules(a) for a in serve._load_gateway_agents(path, None)] == [DENY]
-    assert [rules(a) for a in app.LazyCommandGroup._load_agents_from_config_file(None, path, Console())] == [DENY]
 
 
 def test_served_agents_have_the_rules_of_their_file(tmp_path, monkeypatch):
