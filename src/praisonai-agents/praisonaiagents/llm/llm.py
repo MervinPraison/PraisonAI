@@ -5898,7 +5898,8 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             
             # If we've exhausted reflection attempts
             if verbose and not interaction_displayed:
-                self._show_interaction(prompt, response_text, start_time, {k: v for k, v in details.items() if not k.startswith("agent_")})
+                self._show_interaction(prompt, response_text, start_time,
+                                       {k: v for k, v in details.items() if not k.startswith("agent_")})
                 interaction_displayed = True
             return _prepare_return_value(response_text)
 
@@ -7297,6 +7298,16 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             start_time = time.time()
             reflection_count = 0
             interaction_displayed = False  # Track if interaction has been displayed
+            details = dict(markdown=markdown, agent_name=agent_name, agent_role=agent_role, agent_tools=agent_tools,
+                           task_name=task_name, task_description=task_description, task_id=task_id)
+
+            def show(response, started, *, more=False, reasoning=None):
+                """As in get_response, but a quiet turn reports nothing to ``interaction``."""
+                nonlocal interaction_displayed
+                if verbose and not interaction_displayed:
+                    self._show_interaction(original_prompt, response, started, details,
+                                           intermediate=more, reasoning=reasoning)
+                    interaction_displayed = not more and bool(response or not reasoning)
 
             # Initialize variables for iteration loop
             max_iterations = kwargs.pop("max_iterations", self.max_iter)
@@ -7400,18 +7411,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                     }
 
                     # Display / callback handling
-                    if verbose and not interaction_displayed:
-                        _get_display_functions()['display_interaction'](
-                            original_prompt, response_text,
-                            _intermediate=bool(tool_calls),
-                            markdown=markdown,
-                            generation_time=time.time() - current_time,
-                            console=self.console,
-                            agent_name=agent_name, agent_role=agent_role,
-                            agent_tools=agent_tools, task_name=task_name,
-                            task_description=task_description, task_id=task_id,
-                        )
-                        interaction_displayed = not bool(tool_calls)
+                    show(response_text, current_time, more=bool(tool_calls))
 
                     # Emit llm_content for narrative display
                     if response_text and response_text.strip():
@@ -7634,31 +7634,7 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                             logger.debug(f"Gemini response content: {response_content} -> {response_text}")
                             logger.debug(f"Gemini tool calls: {tool_calls}")
                         
-                        has_tool_calls = bool(tool_calls)
-                        if verbose and not interaction_displayed:
-                            # Display the complete response at once
-                            _get_display_functions()['display_interaction'](
-                                original_prompt,
-                                f"Answer:\n{response_text}" if reasoning_content and response_text
-                                else response_text or (f"Reasoning:\n{reasoning_content}" if reasoning_content else ""),
-                                **({
-                                    "_display_prefix": f"Reasoning:\n{reasoning_content}",
-                                    "_callback_response": response_text,
-                                    **({"_intermediate": True} if has_tool_calls else {}),
-                                } if reasoning_content and response_text else (
-                                    {"_intermediate": True} if (reasoning_content or has_tool_calls) else {}
-                                )),
-                                markdown=markdown,
-                                generation_time=time.time() - start_time,
-                                console=self.console,
-                                agent_name=agent_name,
-                                agent_role=agent_role,
-                                agent_tools=agent_tools,
-                                task_name=task_name,
-                                task_description=task_description,
-                                task_id=task_id
-                            )
-                            interaction_displayed = bool(response_text or not reasoning_content) and not has_tool_calls
+                        show(response_text, start_time, more=bool(tool_calls), reasoning=reasoning_content)
 
                     tool_calls = tool_calls or self._recover_text_tool_calls(response_text, formatted_tools)
 
@@ -7917,27 +7893,10 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             # Preserve tool-loop finalization for structured output and reflection.
             response_text = _unless_blank(final_response_text) or _unless_blank(response_text)
 
-            # Handle output formatting
-            if output_json or output_pydantic:
-                if verbose and not interaction_displayed:
-                    _get_display_functions()['display_interaction'](original_prompt, response_text, markdown=markdown,
-                                     generation_time=time.time() - start_time, console=self.console,
-                                     agent_name=agent_name, agent_role=agent_role, agent_tools=agent_tools,
-                                     task_name=task_name, task_description=task_description, task_id=task_id)
-                    interaction_displayed = True
+            # Structured output, or no reflection: this is the final answer
+            if output_json or output_pydantic or not self_reflect:
+                show(response_text, start_time)
                 return _prepare_return_value(response_text)
-
-            if not self_reflect:
-                display_text = response_text  # the tool loop's answer, "" when only spaces
-                
-                if verbose and not interaction_displayed:
-                    _get_display_functions()['display_interaction'](original_prompt, display_text, markdown=markdown,
-                                     generation_time=time.time() - start_time, console=self.console,
-                                     agent_name=agent_name, agent_role=agent_role, agent_tools=agent_tools,
-                                     task_name=task_name, task_description=task_description, task_id=task_id)
-                    interaction_displayed = True
-                
-                return _prepare_return_value(display_text)
 
             # Handle self-reflection
             reflection_prompt = f"""
@@ -7971,36 +7930,11 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                 # Optionally display reasoning if present
                 if verbose and reasoning_content:
-                    _get_display_functions()['display_interaction'](
-                        "Reflection reasoning:",
-                        f"Reflection result:\n{reflection_text}",
-                        _display_prefix=reasoning_content,
-                        _intermediate=True,
-                        markdown=markdown,
-                        generation_time=time.time() - start_time,
-                        console=self.console,
-                        agent_name=agent_name,
-                        agent_role=agent_role,
-                        agent_tools=agent_tools,
-                        task_name=task_name,
-                        task_description=task_description,
-                        task_id=task_id
-                    )
+                    self._show_interaction("Reflection reasoning:", f"Reflection result:\n{reflection_text}", start_time,
+                                           details, intermediate=True, _display_prefix=reasoning_content)
                 elif verbose:
-                    _get_display_functions()['display_interaction'](
-                        "Self-reflection (non-streaming):",
-                        reflection_text,
-                        _intermediate=True,
-                        markdown=markdown,
-                        generation_time=time.time() - start_time,
-                        console=self.console,
-                        agent_name=agent_name,
-                        agent_role=agent_role,
-                        agent_tools=agent_tools,
-                        task_name=task_name,
-                        task_description=task_description,
-                        task_id=task_id
-                    )
+                    self._show_interaction("Self-reflection (non-streaming):", reflection_text, start_time,
+                                           details, intermediate=True)
             else:
                 # Existing streaming approach
                 if verbose:
@@ -8050,19 +7984,13 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
 
                     if satisfactory and reflection_count >= min_reflect - 1:
                         if verbose and not interaction_displayed:
-                            _get_display_functions()['display_interaction'](prompt, response_text, markdown=markdown,
-                                             generation_time=time.time() - start_time, console=self.console,
-                                             agent_name=agent_name, agent_role=agent_role, agent_tools=agent_tools,
-                                             task_name=task_name, task_description=task_description, task_id=task_id)
+                            self._show_interaction(prompt, response_text, start_time, details)
                             interaction_displayed = True
                         return _prepare_return_value(response_text)
 
                     if reflection_count >= max_reflect - 1:
                         if verbose and not interaction_displayed:
-                            _get_display_functions()['display_interaction'](prompt, response_text, markdown=markdown,
-                                             generation_time=time.time() - start_time, console=self.console,
-                                             agent_name=agent_name, agent_role=agent_role, agent_tools=agent_tools,
-                                             task_name=task_name, task_description=task_description, task_id=task_id)
+                            self._show_interaction(prompt, response_text, start_time, details)
                             interaction_displayed = True
                         return _prepare_return_value(response_text)
 
