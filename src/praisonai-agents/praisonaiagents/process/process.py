@@ -72,7 +72,6 @@ class Process:
         self.workflow_finished = False # ADDED: Workflow finished flag
         self.workflow_cancelled = False # ADDED: Workflow cancellation flag for timeout
         self._state_lock_init = threading.Lock()  # Thread lock for synchronous shared-state updates
-        self._state_lock = None # Lazy-initialized async lock for shared state protection
         self._open_loops: set = set()  # ids of loop tasks whose rows are running
         # Ids of every synthetic ``manager_task`` this Process has injected. Each
         # hierarchical() / ahierarchical() run adds a fresh manager via add_task
@@ -98,14 +97,6 @@ class Process:
         self.verbose = self._verbose
         
         logger.debug(f"Verbose mode: {self._verbose}")
-
-    async def _get_state_lock(self):
-        """Get or create the async state lock (must be called from async context)."""
-        if self._state_lock is None:
-            with self._state_lock_init:  # Use existing threading.Lock for synchronization
-                if self._state_lock is None:  # Double-check after acquiring
-                    self._state_lock = asyncio.Lock()
-        return self._state_lock
 
     def _trace_delegate(self, task_id, tasks_summary):
         """Record the manager's choice as a ``delegate`` hand-off (tracing on only)."""
@@ -790,12 +781,6 @@ class Process:
                         
         return context
     
-    async def _set_workflow_finished(self, value: bool):
-        """Thread-safe setter for workflow_finished flag."""
-        lock = await self._get_state_lock()
-        async with lock:
-            self.workflow_finished = value
-
     def _find_next_not_started_task(self) -> Optional[Task]:
         """Fallback mechanism to find the next 'not started' task."""
         fallback_attempts = 0
@@ -957,20 +942,8 @@ class Process:
         # Parse JSON and validate with Pydantic
         return self._parse_manager_instructions(response, ManagerInstructions)
 
-    async def _check_all_tasks_completed(self) -> bool:
-        """Check if all tasks are completed and handle workflow completion.
-        
-        Returns:
-            bool: True if all tasks are completed and workflow should exit, False otherwise.
-        """
-        if all(task.status == "completed" for task in self.tasks.values()):
-            logger.info("All tasks are completed.")
-            await self._set_workflow_finished(True)
-            return True
-        return False
-    
     def _check_all_tasks_completed_sync(self) -> bool:
-        """Synchronous version of _check_all_tasks_completed.
+        """Check if all tasks are completed and handle workflow completion.
         
         Returns:
             bool: True if all tasks are completed and workflow should exit, False otherwise.
@@ -1100,432 +1073,13 @@ class Process:
           ``when`` task) logs a warning before running and will otherwise
           execute until ``max_iter + len(tasks)`` is reached.
         """
-        logger.debug("=== Starting Async Workflow ===")
-        current_iter = 0  # Track how many times we've looped
-        workflow_start = time.monotonic()  # For timeout enforcement
-        # Build workflow relationships first
-        logger.debug("Building workflow relationships...")
-        for task in self.tasks.values():
-            if task.next_tasks:
-                for next_task_name in task.next_tasks:
-                    next_task = self._task_by_name(next_task_name)
-                    # Skip AgentTeam's inferred navigation-only link between
-                    # independent async tasks so they stay parallel.
-                    if next_task and getattr(next_task, "_navigation_only_prev", None) != task.name:
-                        next_task.previous_tasks.append(task.name)
-                        logger.debug(f"Added {task.name} as previous task for {next_task_name}")
-
-        # Find start task
-        logger.debug("Finding start task...")
-        start_task = None
-        for task_id, task in self.tasks.items():
-            if task.is_start:
-                start_task = task
-                logger.debug(f"Found marked start task: {task.name} (id: {task_id})")
-                break
-
-        if not start_task:
-            start_task = list(self.tasks.values())[0]
-            logger.debug(f"No start task marked, using first task: {start_task.name}")
-
-        # If loop type and no input_file, default to tasks.csv
-        if start_task and start_task.task_type == "loop" and not start_task.input_file:
-            start_task.input_file = "tasks.csv"
-
-        # --- If loop + input_file, read file & create tasks using consolidated helper
-        # Mirrors the sync workflow() pre-expansion so async workflows with a
-        # CSV-driven loop start task run once per row instead of a single time.
-        if start_task and start_task.task_type == "loop" and getattr(start_task, "input_file", None):
-            try:
-                parent_loop_task = start_task
-                parent_input_file = parent_loop_task.input_file
-                self._create_loop_subtasks(parent_loop_task, decision_mode=True)
-                subtasks = [
-                    t for t in self.tasks.values()
-                    if t.name.startswith(parent_loop_task.name + "_")
-                ]
-                if subtasks:
-                    parent_loop_task.status = "completed"
-                    parent_loop_task._subtasks_created = True
-                    start_task = next((t for t in subtasks if t.is_start), subtasks[0])
-                    logger.info(f"Created {len(subtasks)} tasks from: {parent_input_file}")
-            except Exception as e:
-                logger.error(f"Failed to read file tasks: {e}")
-
-        self._warn_unconditional_cycles()
-        current_task = start_task
-        visited_tasks = set()
-        pending = []  # branches of a fan-out that have not run yet
-
-        while current_task:
-            current_iter += 1
-            if current_iter > self._workflow_iter_limit():
-                self._warn_workflow_iter_limit()
-                break
-
-            # Enforce workflow timeout if set
-            if self.workflow_timeout is not None:
-                elapsed = time.monotonic() - workflow_start
-                if elapsed > self.workflow_timeout:
-                    logger.warning(f"Workflow timeout ({self.workflow_timeout}s) exceeded after {elapsed:.1f}s, cancelling workflow.")
-                    self.workflow_cancelled = True
-                    break
-
-            # ADDED: Check workflow finished flag at the start of each cycle
-            if self.workflow_finished:
-                logger.info("Workflow finished early as all tasks are completed.")
-                break
-                
-            # ADDED: Check workflow cancellation flag
-            if self.workflow_cancelled:
-                logger.warning("Workflow has been cancelled, stopping task execution.")
-                break
-
-            # Add task summary at start of each cycle
-            logger.debug(f"""
-=== Workflow Cycle {current_iter} Summary ===
-Total tasks: {len(self.tasks)}
-Outstanding tasks: {sum(1 for t in self.tasks.values() if t.status != "completed")}
-Completed tasks: {sum(1 for t in self.tasks.values() if t.status == "completed")}
-Tasks by status:
-- Not started: {sum(1 for t in self.tasks.values() if t.status == "not started")}
-- In progress: {sum(1 for t in self.tasks.values() if t.status == "in_progress")}
-- Completed: {sum(1 for t in self.tasks.values() if t.status == "completed")}
-Tasks by type:
-- Loop tasks: {sum(1 for t in self.tasks.values() if t.task_type == "loop")}
-- Decision tasks: {sum(1 for t in self.tasks.values() if t.task_type == "decision")}
-- Regular tasks: {sum(1 for t in self.tasks.values() if t.task_type not in ["loop", "decision"])}
-            """)
-
-            # ADDED: Check if all tasks are completed and set workflow_finished flag
-            if await self._check_all_tasks_completed():
-                break  # Exit immediately to prevent task reset
-
-            if current_task is not start_task and self._reached_mid_loop(current_task):
-                loop_task, current_task = current_task, self._enter_loop(current_task)
-                if current_task is None:
-                    if getattr(loop_task, "_loop_rows", None) is None and loop_task.status == "failed":
-                        yield loop_task.id  # no row ran, so the team applies on_error here
-                    current_task = self._go_on(loop_task, self._task_after_loop(loop_task), pending)
-                    await self._set_workflow_finished(current_task is None)
-                    continue
-
-            task_id = current_task.id
-            logger.debug(f"""
-=== Task Execution Details ===
-Current task: {current_task.name}
-Type: {current_task.task_type}
-Status: {current_task.status}
-Previous tasks: {current_task.previous_tasks}
-Next tasks: {current_task.next_tasks}
-Context tasks: {[getattr(t, 'name', str(t)) for t in current_task.context] if current_task.context else []}
-Description length: {len(current_task.description)}
-            """)
-
-            # Pending async predecessors may finish only after this task is
-            # yielded. Resolve their outputs when the task actually executes.
-            current_task._execution_context_builder = self._build_task_context
-
-            # Skip execution for loop tasks, only process their subtasks
-            if current_task.task_type == "loop":
-                logger.debug(f"""
-=== Loop Task Details ===
-Name: {current_task.name}
-ID: {current_task.id}
-Status: {current_task.status}
-Next tasks: {current_task.next_tasks}
-Condition: {current_task.condition}
-Subtasks created: {getattr(current_task, '_subtasks_created', False)}
-Input file: {getattr(current_task, 'input_file', None)}
-                """)
-
-                # Check if subtasks are created and completed
-                if getattr(current_task, "_subtasks_created", False):
-                    subtasks = [
-                        t for t in self.tasks.values()
-                        if t.name.startswith(current_task.name + "_")
-                    ]
-                    logger.debug(f"""
-=== Subtask Status Check ===
-Total subtasks: {len(subtasks)}
-Completed: {sum(1 for st in subtasks if st.status == "completed")}
-Pending: {sum(1 for st in subtasks if st.status != "completed")}
-                    """)
-
-                    # Log detailed subtask info
-                    for st in subtasks:
-                        logger.debug(f"""
-Subtask: {st.name}
-- Status: {st.status}
-- Next tasks: {st.next_tasks}
-- Condition: {st.condition}
-                        """)
-
-                    if subtasks and all(st.status == "completed" for st in subtasks):
-                        logger.debug(f"=== All {len(subtasks)} subtasks completed for {current_task.name} ===")
-
-                        # Mark loop task completed and move to next task
-                        current_task.status = "completed"
-                        logger.debug(f"Loop {current_task.name} marked as completed")
-
-                        # Set result for loop task when all subtasks complete
-                        if not current_task.result:
-                            # Get result from last completed subtask
-                            last_subtask = next((t for t in reversed(subtasks) if t.status == "completed"), None)
-                            if last_subtask and last_subtask.result:
-                                current_task.result = last_subtask.result
-                        
-                        # Route to next task based on condition
-                        if current_task.condition:
-                            # Get decision from result if available
-                            decision_str = None
-                            if current_task.result:
-                                if current_task.result.pydantic and hasattr(current_task.result.pydantic, "decision"):
-                                    decision_str = current_task.result.pydantic.decision.lower().strip()
-                                elif current_task.result.raw:
-                                    decision_str = current_task.result.raw.lower().strip()
-                            
-                            # For loop tasks, use "done" to follow condition path
-                            if current_task.task_type == "loop" and all(t.status == "completed" for t in subtasks):
-                                decision_str = "done"
-                            
-                            target_tasks = current_task.condition.get(decision_str, []) if decision_str else []
-                            task_value = target_tasks[0] if isinstance(target_tasks, list) else target_tasks
-                            next_task = self._task_by_name(task_value)
-                            if next_task:
-                                next_task.status = "not started"  # Reset status to allow execution
-                                logger.debug(f"Routing to {next_task.name} based on decision: {decision_str}")
-                                await self._set_workflow_finished(False)
-                                if pending:
-                                    current_task = self._wait_for_branches(next_task, pending)
-                                    continue
-                                current_task = next_task
-                                # Ensure the task is yielded for execution
-                                if current_task.id not in visited_tasks:
-                                    yield current_task.id
-                                    visited_tasks.add(current_task.id)
-                            else:
-                                # End workflow if no valid next task found
-                                logger.info(f"No valid next task found for decision: {decision_str}")
-                                await self._set_workflow_finished(True)
-                                current_task = None
-                                break
-                else:
-                    logger.debug(f"No subtasks created yet for {current_task.name}")
-                    # Create subtasks if needed
-                    if current_task.input_file:
-                        self._create_loop_subtasks(current_task)
-                        current_task._subtasks_created = True
-                        logger.debug(f"Created subtasks from {current_task.input_file}")
-                    else:
-                        # No input file, mark as done
-                        current_task.status = "completed"
-                        logger.debug(f"No input file, marking {current_task.name} as completed")
-                        if current_task.next_tasks:
-                            next_task_name = current_task.next_tasks[0]
-                            next_task = self._task_by_name(next_task_name)
-                            current_task = next_task
-                        else:
-                            current_task = None
-            else:
-                # Execute non-loop task
-                logger.debug(f"=== Executing non-loop task: {current_task.name} (id: {task_id}) ===")
-                logger.debug(f"Task status: {current_task.status}")
-                logger.debug(f"Task next_tasks: {current_task.next_tasks}")
-                yield task_id
-                visited_tasks.add(task_id)
-
-                # Only end workflow if no next_tasks AND no conditions AND no when-routing
-                if not current_task.next_tasks and not current_task.condition and not self._has_when_routing(current_task) and not any(
-                    t.task_type == "loop" and current_task.name.startswith(t.name + "_")
-                    for t in self.tasks.values()
-                ):
-                    branch = self._next_pending(pending)
-                    if branch:
-                        current_task = branch
-                        continue
-                    logger.info(f"Task {current_task.name} has no next tasks, ending workflow")
-                    await self._set_workflow_finished(True)
-                    current_task = None
-                    break
-
-            # Reset completed task to "not started" so it can run again (atomic operation)
-            # Get async state lock (created within async context)
-            lock = await self._get_state_lock()
-            async with lock:
-                if self.tasks[task_id].status == "completed":
-                    # Never reset loop tasks, decision tasks, or their subtasks if rerun is False
-                    subtask_name = self.tasks[task_id].name
-                    task_to_check = self.tasks[task_id]
-                    logger.debug(f"=== Checking reset for completed task: {subtask_name} ===")
-                    logger.debug(f"Task type: {task_to_check.task_type}")
-                    logger.debug(f"Task status before reset check: {task_to_check.status}")
-                    logger.debug(f"Task rerun: {getattr(task_to_check, 'rerun', True)}") # default to True if not set
-                    logger.debug(f"Task async_execution: {task_to_check.async_execution}")
-
-                    if (getattr(task_to_check, 'rerun', True) and # Corrected condition - reset only if rerun is True (or default True)
-                        task_to_check.task_type != "loop" and # Removed "decision" from exclusion
-                        not any(t.task_type == "loop" and subtask_name.startswith(t.name + "_")
-                               for t in self.tasks.values()) and
-                        not task_to_check.async_execution):  # Don't reset async parallel tasks
-                        logger.debug(f"=== Resetting non-loop, non-decision, non-parallel task {subtask_name} to 'not started' ===")
-                        self.tasks[task_id].status = "not started"
-                        logger.debug(f"Task status after reset: {self.tasks[task_id].status}")
-                    else:
-                        logger.debug(f"=== Skipping reset for loop/decision/subtask/parallel or rerun=False: {subtask_name} ===")
-                        logger.debug(f"Keeping status as: {self.tasks[task_id].status}")
-
-
-            # Determine next task based on result
-            next_task = None
-            if current_task and current_task.result and current_task.status != "failed":
-                if current_task.task_type in ["decision", "loop"]:
-                    # Get decision from pydantic or raw response
-                    decision_str = current_task.result.raw.lower().strip()
-                    if current_task.result.pydantic and hasattr(current_task.result.pydantic, "decision"):
-                        decision_str = current_task.result.pydantic.decision.lower().strip()
-
-                    # Check if task has conditions and next_tasks
-                    if current_task.condition:
-                        # Get target task based on decision
-                        target_tasks = current_task.condition.get(decision_str, [])
-                        # Handle all forms of exit conditions.
-                        # An exit condition terminates the entire team workflow
-                        # (including any remaining pending fan-out branches),
-                        # not only the branch containing this decision task.
-                        if not target_tasks or target_tasks == "exit" or (isinstance(target_tasks, list) and (not target_tasks or target_tasks[0] == "exit")):
-                            self._log_workflow_exit(decision_str, pending)
-                            await self._set_workflow_finished(True)
-                            current_task = None
-                            break
-                        else:
-                            # Find the target task by name
-                            task_value = target_tasks[0] if isinstance(target_tasks, list) else target_tasks
-                            next_task = self._task_by_name(task_value)
-                            if next_task:
-                                next_task.status = "not started"  # Reset status to allow execution
-                                
-                                # NEW: Process validation outcome using typed system
-                                validation_outcome = self._process_validation_outcome(decision_str, current_task)
-                                
-                                # Store typed outcome on task for new callers
-                                next_task.validation_outcome = validation_outcome
-                                
-                                # Backward compatibility: legacy string-based validation feedback  
-                                if decision_str in Process.VALIDATION_FAILURE_DECISIONS:
-                                    if current_task and current_task.result:
-                                        feedback = validation_outcome.to_dict()
-                                        # Flatten context fields to top level for legacy compatibility
-                                        if 'context' in feedback and feedback['context']:
-                                            feedback.update(feedback['context'])
-                                        # Add legacy fields for backward compatibility
-                                        feedback.update({
-                                            'validation_response': decision_str,
-                                            'validation_details': current_task.result.raw,
-                                        })
-                                        next_task.validation_feedback = feedback
-                                        logger.debug(f"Added validation feedback to {next_task.name}: {feedback['validation_response']} (validated task: {feedback.get('validated_task', 'None')})")
-                                
-                                logger.debug(f"Routing to {next_task.name} based on decision: {decision_str} (outcome: {validation_outcome.status})")
-                                # Don't mark workflow as finished when following condition path
-                                await self._set_workflow_finished(False)
-
-            # Unified condition routing (when/then_task/else_task) takes priority
-            # over next_tasks when configured on the current task.
-            when_routing_exhausted = self._chooses(current_task)  # a choice of no task ends the route
-            if not next_task and current_task:
-                if self._has_when_routing(current_task):
-                    when_task = self._resolve_when_routing(current_task)
-                    if when_task:
-                        next_task = when_task
-                        await self._set_workflow_finished(False)
-                    elif not current_task.next_tasks:
-                        # when-routing is authoritative: it resolved to no target
-                        # (e.g. the taken branch has no then/else_task) and there
-                        # is no next_tasks fallback, so this path ends cleanly
-                        # instead of picking an unrelated not-started task.
-                        when_routing_exhausted = True
-
-            # If no condition-based routing, use next_tasks
-            if not next_task and current_task and current_task.next_tasks:
-                next_task = self._follow_next_tasks(current_task, pending)
-                if next_task:
-                    # Reset the next task to allow re-execution
-                    next_task.status = "not started"
-                    # Don't mark workflow as finished if we're in a task loop
-                    if (next_task.previous_tasks and current_task.name in next_task.previous_tasks and 
-                        next_task.next_tasks and 
-                        next_task.next_tasks[0] in self.tasks and 
-                        next_task.name in self.tasks[next_task.next_tasks[0]].previous_tasks):
-                        await self._set_workflow_finished(False)
-                    logger.debug(f"Following next_tasks to {next_task.name}")
-
-            current_task = self._go_on(current_task, next_task, pending)
-            if not current_task and not when_routing_exhausted:
-                current_task = self._find_next_not_started_task() # General fallback if no next task in workflow
-
-
-            if not current_task:
-                # Add final workflow summary
-                logger.debug(f"""
-=== Final Workflow Summary ===
-Total tasks processed: {len(self.tasks)}
-Final status:
-- Completed tasks: {sum(1 for t in self.tasks.values() if t.status == "completed")}
-- Outstanding tasks: {sum(1 for t in self.tasks.values() if t.status != "completed")}
-Tasks by status:
-- Not started: {sum(1 for t in self.tasks.values() if t.status == "not started")}
-- In progress: {sum(1 for t in self.tasks.values() if t.status == "in_progress")}
-- Completed: {sum(1 for t in self.tasks.values() if t.status == "completed")}
-- Failed: {sum(1 for t in self.tasks.values() if t.status == "failed")}
-Tasks by type:
-- Loop tasks: {sum(1 for t in self.tasks.values() if t.task_type == "loop")}
-- Decision tasks: {sum(1 for t in self.tasks.values() if t.task_type == "decision")}
-- Regular tasks: {sum(1 for t in self.tasks.values() if t.task_type not in ["loop", "decision"])}
-Total iterations: {current_iter}
-Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
-                """)
-
-                logger.info("Workflow execution completed")
-                break
-
-            # Add completion logging
-            logger.debug(f"""
-=== Task Completion ===
-Task: {current_task.name}
-Final status: {current_task.status}
-Next task: {next_task.name if next_task else None}
-Iteration: {current_iter}/{self.max_iter}
-Workflow Finished: {self.workflow_finished} # ADDED: Workflow Finished Status
-            """)
+        for task_id in self._workflow_steps():
+            yield task_id
 
     async def asequential(self) -> AsyncGenerator[str, None]:
         """Async version of sequential method"""
-        for task_id in self.tasks:
-            task = self.tasks[task_id]
-            if task.status == "failed":
-                continue  # Skip failed tasks
-            # Check if any context dependency failed without opting into continue
-            if hasattr(task, 'context') and task.context:
-                deps_failed = any(
-                    self.tasks[dep.id].status == "failed"
-                    and not (
-                        getattr(self.tasks[dep.id], 'skip_on_failure', False)
-                        or getattr(self.tasks[dep.id], 'on_error', 'stop') == 'continue'
-                    )
-                    for dep in task.context if hasattr(dep, 'id') and dep.id in self.tasks
-                )
-                # Honor per-task graceful-degradation flags: a task that opted
-                # into skip_on_failure/on_error="continue" still runs even when
-                # an upstream dependency failed.
-                if deps_failed and not (
-                    getattr(task, 'skip_on_failure', False)
-                    or getattr(task, 'on_error', 'stop') == 'continue'
-                ):
-                    task.status = "failed"
-                    continue
-            if task.status != "completed":
-                yield task_id
+        for task_id in self.sequential():
+            yield task_id
 
     async def ahierarchical(self) -> AsyncGenerator[str, None]:
         """Async version of hierarchical method"""
@@ -1798,6 +1352,13 @@ Provide a JSON with the structure:
             alternative="use the Workflow class instead: from praisonaiagents import Workflow; workflow = Workflow(steps=[...]); workflow.start()",
             stacklevel=3
         )
+        yield from self._workflow_steps()
+
+    def _workflow_steps(self):
+        """Yield the ids of the workflow's tasks in the order they must run.
+
+        Shared by workflow() and aworkflow(): choosing the next task never waits.
+        """
         current_iter = 0  # Track how many times we've looped
         workflow_start = time.monotonic()  # For timeout enforcement
         # Build workflow relationships first
@@ -1916,11 +1477,9 @@ Context tasks: {[getattr(t, 'name', str(t)) for t in current_task.context] if cu
 Description length: {len(current_task.description)}
             """)
 
-            # Build context and store separately instead of mutating description
-            current_task._execution_context_builder = None
-            context = self._build_task_context(current_task)
-            # Store context in dedicated field instead of concatenating to description
-            current_task._execution_context = context if context else ""
+            # Pending async predecessors may finish only after this task is
+            # yielded. Resolve their outputs when the task actually executes.
+            current_task._execution_context_builder = self._build_task_context
 
             # Skip execution for loop tasks, only process their subtasks
             if current_task.task_type == "loop":
