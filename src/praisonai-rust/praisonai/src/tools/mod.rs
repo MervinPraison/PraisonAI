@@ -162,6 +162,9 @@ pub struct ToolDefinition {
 pub struct ToolRegistry {
     // A linear scan: registries are small, and a model call dwarfs it.
     tools: Vec<(String, Arc<dyn Tool>)>,
+    // Cached in registration order so the agent loop does not re-build and
+    // clone every JSON Schema tree on each iteration.
+    definitions_cache: Arc<[ToolDefinition]>,
 }
 
 impl ToolRegistry {
@@ -170,27 +173,37 @@ impl ToolRegistry {
         Self::default()
     }
 
+    fn insert_arc(&mut self, tool: Arc<dyn Tool>, definition: ToolDefinition) {
+        let name = tool.name().to_string();
+        let mut defs = self.definitions_cache.to_vec();
+        match self.tools.iter_mut().enumerate().find(|(_, (known, _))| *known == name) {
+            Some((idx, (_, slot))) => {
+                tracing::warn!(tool = %name, "replacing an already registered tool");
+                *slot = tool;
+                if let Some(def_slot) = defs.get_mut(idx) {
+                    *def_slot = definition;
+                }
+            }
+            None => {
+                self.tools.push((name, tool));
+                defs.push(definition);
+            }
+        }
+        self.definitions_cache = Arc::from(defs);
+    }
+
     /// Register a tool
     ///
     /// A tool with the same name is replaced and the new one takes its place in
     /// the order. Use [`try_register`](Self::try_register) to reject
     /// duplicates and names that providers refuse.
     pub fn register(&mut self, tool: impl Tool + 'static) {
-        let name = tool.name().to_string();
-        let tool = Arc::new(tool);
-        match self.tools.iter_mut().find(|(known, _)| *known == name) {
-            Some((_, slot)) => {
-                tracing::warn!(tool = %name, "replacing an already registered tool");
-                *slot = tool;
-            }
-            None => self.tools.push((name, tool)),
-        }
+        let definition = tool.definition();
+        self.insert_arc(Arc::new(tool), definition);
     }
 
-    /// Register a tool, failing on anything that would break later: a name that
-    /// providers refuse, a name already taken, or a definition that does not
-    /// match the tool.
-    pub fn try_register(&mut self, tool: impl Tool + 'static) -> Result<()> {
+    /// Register an already-boxed tool without double-wrapping it in another `Arc`.
+    pub(crate) fn try_register_arc(&mut self, tool: Arc<dyn Tool>) -> Result<()> {
         let name = tool.name();
         validate_tool_name(name)?;
         if self.has(name) {
@@ -210,8 +223,15 @@ impl ToolRegistry {
                 "the parameter schema of tool {name:?} must be a JSON object"
             )));
         }
-        self.register(tool);
+        self.insert_arc(tool, definition);
         Ok(())
+    }
+
+    /// Register a tool, failing on anything that would break later: a name that
+    /// providers refuse, a name already taken, or a definition that does not
+    /// match the tool.
+    pub fn try_register(&mut self, tool: impl Tool + 'static) -> Result<()> {
+        self.try_register_arc(Arc::new(tool))
     }
 
     /// Get a tool by name
@@ -234,7 +254,12 @@ impl ToolRegistry {
 
     /// Get all tool definitions, in registration order
     pub fn definitions(&self) -> Vec<ToolDefinition> {
-        self.tools.iter().map(|(_, t)| t.definition()).collect()
+        self.definitions_cache.to_vec()
+    }
+
+    /// Borrow a shared snapshot of all tool definitions without cloning schemas.
+    pub(crate) fn definitions_shared(&self) -> Arc<[ToolDefinition]> {
+        Arc::clone(&self.definitions_cache)
     }
 
     /// Execute a tool by name
@@ -447,5 +472,38 @@ mod tests {
         assert!(!result.success);
         assert!(result.error.unwrap().contains("no disk"));
         assert!(registry.execute("missing", Value::Null).await.is_err());
+    }
+
+    #[test]
+    fn try_register_arc_avoids_double_boxing_and_caches_definitions() {
+        let shared: Arc<dyn Tool> = Arc::new(FunctionTool::new(
+            "shared",
+            "v1",
+            serde_json::json!({"type": "object"}),
+            |v| async move { Ok(v) },
+        ));
+        let mut registry = ToolRegistry::new();
+        registry.try_register_arc(Arc::clone(&shared)).unwrap();
+
+        let stored = registry.get("shared").unwrap();
+        assert!(Arc::ptr_eq(&shared, &stored));
+
+        let snap1 = registry.definitions_shared();
+        let snap2 = registry.definitions_shared();
+        assert!(Arc::ptr_eq(&snap1, &snap2));
+        assert_eq!(snap1.len(), 1);
+        assert_eq!(snap1[0].description, "v1");
+
+        // Replacing invalidates the cached snapshot and updates the description.
+        registry.register(FunctionTool::new(
+            "shared",
+            "v2",
+            serde_json::json!({"type": "object"}),
+            |v| async move { Ok(v) },
+        ));
+        let snap3 = registry.definitions_shared();
+        assert!(!Arc::ptr_eq(&snap1, &snap3));
+        assert_eq!(snap3.len(), 1);
+        assert_eq!(snap3[0].description, "v2");
     }
 }

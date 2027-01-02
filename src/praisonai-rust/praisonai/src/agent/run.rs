@@ -62,15 +62,15 @@ impl Default for ToolLimits {
 /// What a run needs. Shared by all runs of an agent.
 pub(super) struct Engine {
     pub(super) id: String,
-    pub(super) name: String,
-    pub(super) instructions: String,
+    pub(super) name: Cow<'static, str>,
+    pub(super) instructions: Cow<'static, str>,
     pub(super) llm: Arc<dyn LlmProvider>,
     pub(super) tools: RwLock<ToolRegistry>,
     pub(super) memory: Arc<RwLock<Memory>>,
     pub(super) config: AgentConfig,
     pub(super) limits: ToolLimits,
     pub(super) controls: Controls,
-    pub(super) session_id: String,
+    pub(super) session_id: Option<String>,
     /// For runs that bring none of their own.
     pub(super) output_schema: Option<Arc<OutputSchema>>,
 }
@@ -78,8 +78,12 @@ pub(super) struct Engine {
 /// Seams. Everything that inspects, changes or blocks a run belongs in
 /// [`Controls`] and is called from these functions, not from the loop.
 impl Engine {
+    fn session_id(&self) -> &str {
+        self.session_id.as_deref().unwrap_or(&self.id)
+    }
+
     fn about(&self, event: HookEvent) -> HookInput {
-        HookInput::new(event, &self.session_id).with_agent(&self.name)
+        HookInput::new(event, self.session_id()).with_agent(self.name.as_ref())
     }
 
     /// Before a run: the prompt to use, or the answer to give without a run.
@@ -355,7 +359,7 @@ impl Engine {
         let history = self.memory.read().await.history().await?;
         // With room for the prompt and the answer.
         let mut messages = Vec::with_capacity(history.len() + 3);
-        messages.push(Message::system(self.instructions.clone()));
+        messages.push(Message::system(self.instructions.as_ref()));
         messages.extend(complete_tool_turns(history));
         let turn = messages.len();
         messages.push(Message::user(prompt).with_images(images));
@@ -368,14 +372,14 @@ impl Engine {
 
         while output.lock().iterations < self.config.max_iterations {
             // Read each time: a tool may have added another one.
-            let definitions = self.tools.read().await.definitions();
+            let definitions = self.tools.read().await.definitions_shared();
             let native = schema.filter(|schema| {
                 let tools = (!definitions.is_empty()).then_some(&definitions[..]);
                 let request = LlmRequest::new(&messages, tools).with_output(schema);
                 self.llm.supports_output_schema(&request)
             });
             if let Some(schema) = schema {
-                messages[0].content = self.instructions.clone();
+                messages[0].content = self.instructions.as_ref().to_string();
                 if native.is_none() {
                     let instruction = schema.instruction();
                     messages[0].content = format!("{}\n\n{instruction}", self.instructions);
