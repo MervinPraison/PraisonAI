@@ -4019,21 +4019,7 @@ class OpenAIClient:
                 tool_calls = getattr(final_response.choices[0].message, 'tool_calls', None)
                 
                 if tool_calls and execute_tool_fn:
-                    # Convert ToolCall dataclass objects to dict for JSON serialization
-                    serializable_tool_calls = []
-                    for tc in tool_calls:
-                        if isinstance(tc, ToolCall):
-                            # Convert dataclass to dict
-                            serializable_tool_calls.append({
-                                "id": tc.id,
-                                "type": tc.type,
-                                "function": tc.function
-                            })
-                        else:
-                            # Already an OpenAI object, keep as is
-                            serializable_tool_calls.append(tc)
-                    
-                    messages.append(_tool_call_message(final_response.choices[0].message, serializable_tool_calls))
+                    messages.append(_tool_call_message(final_response.choices[0].message, _serializable_calls(tool_calls)))
                     
                     # Collect media-bearing follow-ups to flush after all tool
                     # replies for this turn (keeps tool replies consecutive).
@@ -4092,25 +4078,9 @@ class OpenAIClient:
                             and tool_result.get("error")
                         ):
                             _tool_success = False
-                        # Serialize the result separately from execution so a tool
-                        # that SUCCEEDS but returns a non-JSON-serializable value
-                        # (such as bytes or a custom object) is not
-                        # misreported as an execution error -- parity with the
-                        # sync/async non-streaming loops' (TypeError, ValueError)
-                        # fallback.
-                        _serialized_ok = True
-                        try:
-                            results_str = (
-                                _serialize_tool_result(tool_result)
-                                if tool_result is not None else "Function returned an empty output"
-                            )
-                        except (TypeError, ValueError, RecursionError):
-                            _serialized_ok = False
-                            if not _has_multimodal_tool_content(tool_result):
-                                tool_result = {"result": str(tool_result)}
-                                results_str = _serialize_tool_result(tool_result)
-                            else:
-                                results_str = _serialize_tool_result({"result": str(tool_result)})
+                        # Outside the try above: a tool that SUCCEEDS with a value JSON
+                        # cannot hold is not an execution error.
+                        tool_result, results_str, _serialized_ok = _tool_result_text(tool_result)
                         
                         # Trigger single structured callback with result, timing, and status
                         _output_preview = f"{results_str[:200]}{'...' if len(results_str) > 200 else ''}"
@@ -4127,22 +4097,8 @@ class OpenAIClient:
                         if verbose:
                             yield f"\n[Function result: {results_str}]"
                         
-                        _tc_id = tool_call.id if hasattr(tool_call, 'id') else tool_call['id']
-                        _tool_result_for_mm = (
-                            _with_media_metadata(tool_result, results_str)
-                            if _serialized_ok
-                            else tool_result
-                        )
-                        if not _try_append_multimodal_tool_result(
-                            messages, _tool_result_for_mm, _tc_id,
-                            function_name=function_name,
-                            deferred_followups=_deferred_media_followups, model=model,
-                        ):
-                            messages.append({
-                                "role": "tool",
-                                "tool_call_id": _tc_id,
-                                "content": results_str
-                            })
+                        _append_tool_result(messages, tool_call, function_name, tool_result, results_str,
+                                            _serialized_ok, _deferred_media_followups, model)
 
                     if _deferred_media_followups:
                         messages.extend(_deferred_media_followups)
