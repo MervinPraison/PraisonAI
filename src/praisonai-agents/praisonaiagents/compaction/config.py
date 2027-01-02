@@ -69,6 +69,13 @@ class CompactionConfig:
     # Iterative summarization
     enable_iterative_summary: bool = True  # Build on previous summaries instead of starting from scratch
     max_inline_images: Optional[int] = None  # Offload older inline images beyond newest N (None = keep all)
+
+    # Proactive background precomputation and prompt-cache awareness (opt-in)
+    proactive_precompute: bool = False  # Precompute summary off the critical path before ceiling
+    precompute_lead_pct: float = 0.10  # Lead margin below ceiling (fraction of max_tokens, 0 disables)
+    prompt_cache_ttl_seconds: float = 300.0  # Assumed provider prompt-cache TTL (seconds)
+    cache_margin_seconds: float = 60.0  # Remaining cache lifetime above which a cache is treated as fresh
+    max_precompute_failures: int = 2  # Cap consecutive precompute failures before backing off
     
     def __post_init__(self):
         """Validate and normalize configuration values."""
@@ -85,3 +92,11 @@ class CompactionConfig:
             raise ValueError("max_tool_result_size must be > 0")
         if self.max_inline_images is not None and self.max_inline_images < 0:
             raise ValueError("max_inline_images must be >= 0")
+        if not 0.0 <= self.precompute_lead_pct < 1.0:
+            raise ValueError("precompute_lead_pct must be between 0.0 and 1.0")
+        if self.prompt_cache_ttl_seconds < 0.0:
+            raise ValueError("prompt_cache_ttl_seconds must be >= 0")
+        if self.cache_margin_seconds < 0.0:
+            raise ValueError("cache_margin_seconds must be >= 0")
+        if self.max_precompute_failures < 0:
+            raise ValueError("max_precompute_failures must be >= 0")

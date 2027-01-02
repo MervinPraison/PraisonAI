@@ -24,6 +24,7 @@ class CompactionResult:
     tool_results_pruned: int = 0  # Number of tool results deduplicated/pruned
     previous_summary_reused: bool = False  # Whether iterative summary was used
     was_skipped_due_to_low_savings: bool = False  # Whether compaction was skipped due to anti-thrashing
+    used_precomputed: bool = False  # Whether a background precomputed summary was swapped in
     
     def __post_init__(self):
         """Initialize computed fields after construction."""
@@ -67,6 +68,7 @@ class CompactionResult:
             "tool_results_pruned": self.tool_results_pruned,
             "previous_summary_reused": self.previous_summary_reused,
             "was_skipped_due_to_low_savings": self.was_skipped_due_to_low_savings,
+            "used_precomputed": self.used_precomputed,
             "summary": self.summary
         }
 

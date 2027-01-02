@@ -426,6 +426,11 @@ class MemoryMixin:
             # calls in earlier, independent conversations are not a loop.
             if getattr(self, "_loop_detector_history", None):
                 self._loop_detector_history.clear()
+            # Drop cached compactors so the next conversation cannot inherit
+            # previous iterative summaries or in-flight precomputes.
+            reset_compactors = getattr(self, "_reset_cached_compactors", None)
+            if reset_compactors is not None:
+                reset_compactors()
 
     def prune_history(self, keep_last: int = 5) -> int:
         """

@@ -4,8 +4,15 @@ Context Compactor for PraisonAI Agents.
 Manages context window by compacting messages when needed.
 """
 
+import contextlib
+import contextvars
+import copy
+import hashlib
+import json
 import re
 import threading
+import time
+from dataclasses import dataclass
 from praisonaiagents._logging import get_logger
 from typing import List, Dict, Any, Optional, Callable, Awaitable, Tuple
 import asyncio
@@ -16,6 +23,27 @@ from .result import CompactionResult
 from .protocols import ToolResultPrunerProtocol, MessageFormatterProtocol, SummaryBuilderProtocol
 
 logger = get_logger(__name__)
+
+
+def _token_is_cancelled(cancel_token: Any) -> bool:
+    """Return True if an optional InterruptController / Event cancel token is set."""
+    return cancel_token is not None and bool(getattr(cancel_token, "is_set", lambda: False)())
+
+
+@dataclass
+class _PrecomputedSummary:
+    """Background-built summary keyed to the older transcript prefix it covers."""
+    prefix_key: str
+    cut: int
+    strategy: str
+    focus_topic: str
+    prev_summary_idx: int
+    prev_summary_hash: str
+    summary_msg: Optional[Dict[str, Any]]
+    raw_summary: Optional[str]
+    used_previous_summary: bool
+    summary_written: bool
+    created_at: float
 
 
 # Cache for the one-time offline-safe tiktoken probe (see estimate_tokens).
@@ -165,6 +193,56 @@ class ContextCompactor:
         
         # Reset state tracking for each compact() call
         self._used_previous_summary: bool = False
+
+        # Proactive precompute & prompt-cache awareness state
+        self._precompute_lock = threading.Lock()
+        self._precomputed: Optional[_PrecomputedSummary] = None
+        self._in_flight_key: Optional[str] = None
+        self._in_flight_task: Optional[asyncio.Task] = None
+        self._in_flight_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._in_flight_thread: Optional[threading.Thread] = None
+        self._in_flight_cancel: Optional[threading.Event] = None
+        self._in_flight_cancel_sent: Optional[threading.Event] = None
+        self._settling_threads: List[threading.Thread] = []
+        self._precompute_failures: int = 0
+        self._cache_established_at: Optional[float] = None
+
+    def __deepcopy__(self, memo: Dict[int, Any]) -> "ContextCompactor":
+        """Copy configuration and summary state with fresh locks and no inherited background work."""
+        clone = type(self).__new__(type(self))
+        memo[id(self)] = clone
+        clone.config = copy.deepcopy(self.config, memo)
+        clone.max_tokens = self.max_tokens
+        clone.target_tokens = self.target_tokens
+        clone.strategy = self.strategy
+        clone.preserve_system = self.preserve_system
+        clone.preserve_recent = self.preserve_recent
+        clone.llm_summarize_fn = self.llm_summarize_fn
+        clone._default_tool_pruner = copy.deepcopy(self._default_tool_pruner, memo)
+        if self.tool_pruner is self._default_tool_pruner:
+            clone.tool_pruner = clone._default_tool_pruner
+        else:
+            clone.tool_pruner = copy.deepcopy(self.tool_pruner, memo)
+        clone.message_formatter = copy.deepcopy(self.message_formatter, memo)
+        clone.summary_builder = copy.deepcopy(self.summary_builder, memo)
+        clone._last_savings_pct = self._last_savings_pct
+        clone._low_savings_streak = self._low_savings_streak
+        clone._low_savings_tokens = self._low_savings_tokens
+        clone._previous_summary = self._previous_summary
+        clone._previous_summary_global_idx = self._previous_summary_global_idx
+        clone._used_previous_summary = False
+        clone._precompute_lock = threading.Lock()
+        clone._precomputed = None
+        clone._in_flight_key = None
+        clone._in_flight_task = None
+        clone._in_flight_loop = None
+        clone._in_flight_thread = None
+        clone._in_flight_cancel = None
+        clone._in_flight_cancel_sent = None
+        clone._settling_threads = []
+        clone._precompute_failures = 0
+        clone._cache_established_at = None
+        return clone
     
     def estimate_tokens(self, text: str) -> int:
         """
@@ -225,27 +303,756 @@ class ContextCompactor:
         """Count total tokens in messages."""
         return sum(self.count_message_tokens(m) for m in messages)
     
-    def needs_compaction(self, messages: List[Dict[str, Any]]) -> bool:
+    def note_cache_activity(self, *, now: Optional[float] = None) -> None:
+        """Record that the provider prompt cache for the current prefix is active."""
+        self._cache_established_at = time.monotonic() if now is None else float(now)
+
+    def clear_cache_activity(self) -> None:
+        """Clear prompt-cache tracking after a prefix-rewriting pass."""
+        self._cache_established_at = None
+
+    def remaining_cache_lifetime(
+        self,
+        *,
+        cache_remaining_seconds: Optional[float] = None,
+        now: Optional[float] = None,
+    ) -> Optional[float]:
+        """Return estimated remaining prompt-cache lifetime in seconds, or None if unknown."""
+        if cache_remaining_seconds is not None:
+            return max(0.0, float(cache_remaining_seconds))
+        if self._cache_established_at is None or self.config.prompt_cache_ttl_seconds <= 0.0:
+            return None
+        current = time.monotonic() if now is None else float(now)
+        elapsed = max(0.0, current - self._cache_established_at)
+        return max(0.0, self.config.prompt_cache_ttl_seconds - elapsed)
+
+    def is_prompt_cache_fresh(
+        self,
+        *,
+        cache_remaining_seconds: Optional[float] = None,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Return True when a tracked prompt cache still has > cache_margin_seconds left."""
+        remaining = self.remaining_cache_lifetime(
+            cache_remaining_seconds=cache_remaining_seconds, now=now
+        )
+        return remaining is not None and remaining > self.config.cache_margin_seconds
+
+    def lead_threshold_tokens(self) -> int:
+        """Token threshold below max_tokens where background precomputation begins."""
+        return int(self.max_tokens * (1.0 - self.config.precompute_lead_pct))
+
+    @staticmethod
+    def _hash_text(text: Optional[str]) -> str:
+        if not text:
+            return ""
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _compute_prefix_key(other_prefix: List[Dict[str, Any]]) -> str:
+        """Stable content hash covering all fields of the older non-system prefix."""
+        payload = json.dumps(other_prefix, sort_keys=True, default=str)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _strategy_value(self) -> str:
+        return self.strategy.value if isinstance(self.strategy, CompactionStrategy) else str(self.strategy)
+
+    def _is_summarizing_strategy(self) -> bool:
+        return self._strategy_value() in (
+            CompactionStrategy.SUMMARIZE.value,
+            CompactionStrategy.LLM_SUMMARIZE.value,
+        )
+
+    def _split_for_summary(
+        self,
+        messages: List[Dict[str, Any]],
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], int, List[Dict[str, Any]], bool]:
+        """Partition messages into system, other, snapped cut, slice to summarize, and iterative flag."""
+        system_msgs, other_msgs = self._split_preserved_system(messages)
+        keep = max(self.preserve_recent, 1)
+        if len(other_msgs) > keep:
+            cut = self._snap_to_pair_boundary(other_msgs, len(other_msgs) - keep)
+        else:
+            cut = 0
+
+        if self._strategy_value() == CompactionStrategy.LLM_SUMMARIZE.value:
+            total_original_messages = len(messages)
+            if (
+                self.config.enable_iterative_summary
+                and self._previous_summary
+                and total_original_messages > self._previous_summary_global_idx
+            ):
+                messages_since_summary = total_original_messages - self._previous_summary_global_idx
+                new_older_messages = max(0, messages_since_summary - keep)
+                to_summarize = (
+                    other_msgs[-messages_since_summary:cut] if new_older_messages > 0 else []
+                )
+                return system_msgs, other_msgs, cut, to_summarize, True
+
+        return system_msgs, other_msgs, cut, other_msgs[:cut], False
+
+    def _build_naive_summary_message(
+        self, older: List[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        """Build the deterministic summary message for SUMMARIZE."""
+        if not older:
+            return None
+        summary_parts = []
+        for msg in older:
+            role = msg.get("role", "unknown")
+            content = msg.get("content", "")
+            if isinstance(content, str) and content:
+                summary_parts.append(f"{role}: {content[:100]}...")
+        if not summary_parts:
+            return None
+        summary = "[Previous conversation summary]\n" + "\n".join(summary_parts[:5])
+        return {"role": "system", "content": summary}
+
+    def _build_llm_sync_summary_unit(
+        self,
+        to_summarize: List[Dict[str, Any]],
+        focus_topic: str,
+        used_previous_summary: bool,
+        previous_summary: Optional[str],
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], bool]:
+        """Build the summary message for sync LLM_SUMMARIZE (no async LLM callable)."""
+        if not (to_summarize or previous_summary):
+            return None, None, False
+        summary_parts = []
+        if used_previous_summary and previous_summary:
+            summary_parts.append(f"[Previous Summary]: {previous_summary}")
+            summary_parts.append("[New Activity]:")
+        for msg in to_summarize:
+            role = msg.get("role", "unknown")
+            content = msg.get("content", "")
+            if isinstance(content, str) and content:
+                if focus_topic and focus_topic.lower() in content.lower():
+                    summary_parts.append(f"[{role}] *FOCUS*: {content[:200]}...")
+                else:
+                    summary_parts.append(f"[{role}]: {content[:150]}...")
+        if not summary_parts:
+            return None, None, False
+        focus_hint = f"\nFocus on: {focus_topic}" if focus_topic else ""
+        if used_previous_summary:
+            summary = (
+                f"[Iterative conversation summary - update with new activity{focus_hint}]\n"
+                + "\n".join(summary_parts[:15])
+            )
+        else:
+            summary = (
+                f"[Compacted conversation history - summarize key points{focus_hint}]\n"
+                + "\n".join(summary_parts[:10])
+            )
+        if hasattr(self.config, "compaction_prefix") and self.config.compaction_prefix:
+            summary = f"{self.config.compaction_prefix}\n\n{summary}"
+        summary_msg = {
+            "role": "system",
+            "content": summary,
+            "_compacted": True,
+            "_original_count": len(to_summarize),
+            "_iterative": used_previous_summary,
+            "_focus_topic": focus_topic,
+        }
+        return summary_msg, summary, True
+
+    async def _build_llm_async_summary_unit(
+        self,
+        older: List[Dict[str, Any]],
+        focus_topic: str,
+        used_previous_summary: bool,
+        previous_summary: Optional[str],
+        *,
+        raise_on_error: bool = False,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], bool]:
+        """Build the summary message via async LLM call (reused by compact_async and precompute)."""
+        if not older:
+            return None, None, False
+        if self.llm_summarize_fn:
+            try:
+                if self.message_formatter:
+                    history_text = self.message_formatter.format_for_summary(older)
+                else:
+                    from ..context.tokens import _INLINE_IMAGE_TYPES
+
+                    summary_messages = []
+                    for message in older:
+                        content = message.get("content")
+                        if isinstance(content, list):
+                            content = [
+                                {"type": "text", "text": "[inline image]"}
+                                if isinstance(part, dict) and part.get("type") in _INLINE_IMAGE_TYPES
+                                else part
+                                for part in content
+                            ]
+                            message = {**message, "content": content}
+                        summary_messages.append(message)
+                    history_text = str(summary_messages)
+
+                focus_hint = f" Focus especially on: {focus_topic}." if focus_topic else ""
+                iterative_hint = ""
+                if used_previous_summary and previous_summary:
+                    iterative_hint = (
+                        f"\n\n[Previous Summary]: {previous_summary}\n[New Activity to Add]:"
+                    )
+
+                prompt = (
+                    "Summarise the following conversation history. Preserve verbatim: "
+                    "all file paths, IDs, hashes, URLs, task references, error messages, "
+                    "tool outputs, and the user's requests. Be concise but complete. "
+                    f"Focus on facts and actions taken, not general conversation.{focus_hint}"
+                    f"{iterative_hint}\n\n{history_text}"
+                )
+
+                summary = await self.llm_summarize_fn(prompt)
+                summary_content = (
+                    f"[Iterative conversation summary]\n{summary}"
+                    if used_previous_summary
+                    else f"[Previous conversation summary]\n{summary}"
+                )
+                summary_msg = {
+                    "role": "system",
+                    "content": summary_content,
+                    "_compacted": True,
+                    "_original_count": len(older),
+                    "_llm_generated": True,
+                    "_iterative": used_previous_summary,
+                    "_focus_topic": focus_topic,
+                }
+                return summary_msg, summary, True
+            except Exception as e:
+                if raise_on_error:
+                    raise
+                logger.warning(f"LLM summarization failed, falling back to naive: {e}")
+                summary_parts = []
+                for msg in older:
+                    role = msg.get("role", "unknown")
+                    content = str(msg.get("content", ""))
+                    if content:
+                        summary_parts.append(f"[{role}]: {content[:150]}...")
+                if summary_parts:
+                    summary = (
+                        "[Compacted conversation history - LLM summarization failed]\n"
+                        + "\n".join(summary_parts[:10])
+                    )
+                    return {
+                        "role": "system",
+                        "content": summary,
+                        "_compacted": True,
+                        "_original_count": len(older),
+                        "_fallback": True,
+                    }, None, False
+                return None, None, False
+
+        summary_parts = []
+        for msg in older:
+            role = msg.get("role", "unknown")
+            content = str(msg.get("content", ""))
+            if content:
+                summary_parts.append(f"[{role}]: {content[:150]}...")
+        if summary_parts:
+            summary = (
+                "[Compacted conversation history - no LLM function]\n"
+                + "\n".join(summary_parts[:10])
+            )
+            return {
+                "role": "system",
+                "content": summary,
+                "_compacted": True,
+                "_original_count": len(older),
+                "_fallback": True,
+            }, None, False
+        return None, None, False
+
+    def has_ready_precomputed(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        focus_topic: str = "",
+        proactive: bool = False,
+    ) -> bool:
+        """Return True when a completed precomputed summary matches ``messages``."""
+        with self._precompute_lock:
+            entry = self._precomputed
+        if entry is None:
+            return False
+        processed_messages, _ = self._prepare_tool_results(messages)
+        return (
+            self._match_precomputed_entry(
+                entry, processed_messages, focus_topic, proactive=proactive
+            )
+            is not None
+        )
+
+    def _match_precomputed_entry(
+        self,
+        entry: _PrecomputedSummary,
+        messages: List[Dict[str, Any]],
+        focus_topic: str,
+        *,
+        proactive: bool = False,
+    ) -> Optional[Tuple[List[Dict[str, Any]], int]]:
+        """Validate ``entry`` against ``messages`` and return ``(compacted, kept_recent)`` or None."""
+        current_prev_idx = (
+            self._previous_summary_global_idx if self.config.enable_iterative_summary else 0
+        )
+        current_prev_summary = (
+            self._previous_summary if self.config.enable_iterative_summary else None
+        )
+        if (
+            entry.strategy != self._strategy_value()
+            or entry.focus_topic != focus_topic
+            or entry.prev_summary_idx != current_prev_idx
+            or entry.prev_summary_hash != self._hash_text(current_prev_summary)
+        ):
+            return None
+
+        system_msgs, other_msgs = self._split_preserved_system(messages)
+        if entry.cut <= 0 or entry.cut >= len(other_msgs):
+            return None
+        if self._compute_prefix_key(other_msgs[:entry.cut]) != entry.prefix_key:
+            return None
+        if self._snap_to_pair_boundary(other_msgs, entry.cut) != entry.cut:
+            return None
+
+        recent = other_msgs[entry.cut:]
+        compacted = list(system_msgs)
+        if entry.summary_msg is not None:
+            compacted.append(dict(entry.summary_msg))
+        compacted.extend(recent)
+
+        # For proactive swaps (when messages already fit) and prefix matches
+        # (new turns arrived after precompute), require that swapping the
+        # precomputed prefix strictly reduces tokens and fits within max_tokens.
+        keep = max(self.preserve_recent, 1)
+        current_cut = (
+            self._snap_to_pair_boundary(other_msgs, len(other_msgs) - keep)
+            if len(other_msgs) > keep
+            else 0
+        )
+        if proactive or entry.cut != current_cut:
+            original_tokens = self.count_total_tokens(messages)
+            compacted_tokens = self.count_total_tokens(compacted)
+            if compacted_tokens > self.max_tokens or compacted_tokens >= original_tokens:
+                return None
+
+        return compacted, len(recent)
+
+    def _try_consume_precomputed(
+        self,
+        messages: List[Dict[str, Any]],
+        focus_topic: str,
+        *,
+        proactive: bool = False,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Swap in a ready precomputed summary if valid; never blocks."""
+        with self._precompute_lock:
+            entry = self._precomputed
+        if entry is None:
+            return None
+        matched = self._match_precomputed_entry(
+            entry, messages, focus_topic, proactive=proactive
+        )
+        if matched is None:
+            with self._precompute_lock:
+                if self._precomputed is entry:
+                    self._precomputed = None
+            return None
+
+        compacted, kept_recent = matched
+        with self._precompute_lock:
+            if self._precomputed is entry:
+                self._precomputed = None
+            self._precompute_failures = 0
+
+        self._used_previous_summary = entry.used_previous_summary
+        if entry.summary_written and self.config.enable_iterative_summary:
+            self._previous_summary = entry.raw_summary
+            self._previous_summary_global_idx = len(compacted) - kept_recent
+        return compacted
+
+    def should_precompute(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        focus_topic: str = "",
+        cache_remaining_seconds: Optional[float] = None,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Return True if a background precompute should be started for ``messages``."""
+        if not self.config.proactive_precompute or self.config.precompute_lead_pct <= 0.0:
+            return False
+        if not self._is_summarizing_strategy():
+            return False
+        if self.config.max_precompute_failures == 0:
+            return False
+        with self._precompute_lock:
+            if self._precompute_failures >= self.config.max_precompute_failures:
+                return False
+            if self._in_flight_key is not None:
+                return False
+
+        total_tokens = self.count_total_tokens(messages)
+        if total_tokens < self.lead_threshold_tokens():
+            return False
+        if self._should_skip_low_savings(total_tokens):
+            return False
+        if self.has_ready_precomputed(messages, focus_topic=focus_topic):
+            return False
+
+        _, _, cut, to_summarize, used_previous = self._split_for_summary(messages)
+        active_prev_summary = self._previous_summary if used_previous else None
+        if cut <= 0 or (not to_summarize and not active_prev_summary):
+            return False
+        # Cache lifetime is intentionally not used to block background precompute
+        # inside the lead zone: precomputing reads a snapshot without rewriting
+        # the prompt prefix, so the live prompt cache stays warm while the
+        # summary builds off the critical path.
+        _ = (cache_remaining_seconds, now)
+        return True
+
+    def precompute(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        focus_topic: str = "",
+        cancel_token: Any = None,
+        cache_remaining_seconds: Optional[float] = None,
+        now: Optional[float] = None,
+        force: bool = False,
+    ) -> bool:
+        """Schedule a background summary build off the critical path.
+
+        Returns True when a new background precompute was launched, False when
+        skipped (not in lead zone, already ready/in-flight, failure cap reached,
+        unsupported strategy, or cancelled). Never blocks the caller.
         """
-        Check if messages need compaction with anti-thrashing protection.
+        if _token_is_cancelled(cancel_token):
+            return False
+        if not force and not self.should_precompute(
+            messages,
+            focus_topic=focus_topic,
+            cache_remaining_seconds=cache_remaining_seconds,
+            now=now,
+        ):
+            return False
+        if not self._is_summarizing_strategy() or self.config.max_precompute_failures == 0:
+            return False
+
+        processed_messages, _ = self._prepare_tool_results(messages)
+        _, other_msgs, cut, to_summarize, used_previous = self._split_for_summary(
+            processed_messages
+        )
+        prev_idx = (
+            self._previous_summary_global_idx if self.config.enable_iterative_summary else 0
+        )
+        prev_summary = self._previous_summary if used_previous else None
+        if cut <= 0 or (not to_summarize and not prev_summary):
+            return False
+
+        prefix_key = self._compute_prefix_key(other_msgs[:cut])
+        strategy_val = self._strategy_value()
+        prev_hash = self._hash_text(
+            self._previous_summary if self.config.enable_iterative_summary else None
+        )
+        # Snapshot the older messages so caller mutations never race with the worker.
+        older_snapshot = [dict(m) for m in to_summarize]
+        cancel_event = threading.Event()
+        cancel_sent = threading.Event()
+
+        with self._precompute_lock:
+            if self._precompute_failures >= self.config.max_precompute_failures:
+                return False
+            if self._in_flight_key is not None:
+                return False
+            if (
+                self._precomputed is not None
+                and self._precomputed.prefix_key == prefix_key
+                and self._precomputed.cut == cut
+                and self._precomputed.strategy == strategy_val
+                and self._precomputed.focus_topic == focus_topic
+                and self._precomputed.prev_summary_idx == prev_idx
+                and self._precomputed.prev_summary_hash == prev_hash
+            ):
+                return False
+            self._in_flight_key = prefix_key
+            self._in_flight_cancel = cancel_event
+            self._in_flight_cancel_sent = cancel_sent
+
+        def _is_cancelled() -> bool:
+            return cancel_event.is_set() or _token_is_cancelled(cancel_token)
+
+        def _store_or_drop(
+            summary_msg: Optional[Dict[str, Any]],
+            raw_summary: Optional[str],
+            summary_written: bool,
+        ) -> None:
+            if _is_cancelled():
+                return
+            entry = _PrecomputedSummary(
+                prefix_key=prefix_key,
+                cut=cut,
+                strategy=strategy_val,
+                focus_topic=focus_topic,
+                prev_summary_idx=prev_idx,
+                prev_summary_hash=prev_hash,
+                summary_msg=summary_msg,
+                raw_summary=raw_summary,
+                used_previous_summary=used_previous,
+                summary_written=summary_written,
+                created_at=time.monotonic(),
+            )
+            with self._precompute_lock:
+                if self._in_flight_cancel is cancel_event and not _is_cancelled():
+                    self._precomputed = entry
+                    self._precompute_failures = 0
+
+        def _record_failure(exc: Exception) -> None:
+            logger.debug("Background compaction precompute failed: %s", exc, exc_info=True)
+            with self._precompute_lock:
+                if self._in_flight_cancel is cancel_event:
+                    self._precompute_failures += 1
+
+        def _cleanup() -> None:
+            with self._precompute_lock:
+                if self._in_flight_cancel is cancel_event:
+                    self._in_flight_key = None
+                    self._in_flight_task = None
+                    self._in_flight_loop = None
+                    self._in_flight_thread = None
+                    self._in_flight_cancel = None
+                    self._in_flight_cancel_sent = None
+                self._settling_threads = [
+                    th for th in self._settling_threads
+                    if th.is_alive() and th is not threading.current_thread()
+                ]
+
+        def _run_sync_unit() -> Tuple[Optional[Dict[str, Any]], Optional[str], bool]:
+            if strategy_val == CompactionStrategy.SUMMARIZE.value:
+                return self._build_naive_summary_message(older_snapshot), None, False
+            return self._build_llm_sync_summary_unit(
+                older_snapshot, focus_topic, used_previous, prev_summary
+            )
+
+        async def _await_cancellable(coro: Awaitable[Any]) -> Any:
+            inner = asyncio.create_task(coro)
+            with self._precompute_lock:
+                if self._in_flight_cancel is cancel_event:
+                    self._in_flight_loop = asyncio.get_running_loop()
+                    self._in_flight_task = inner
+
+            async def _watch() -> None:
+                while not inner.done():
+                    if _is_cancelled():
+                        if not cancel_sent.is_set():
+                            cancel_sent.set()
+                            inner.cancel()
+                        return
+                    await asyncio.sleep(0.02)
+
+            watcher = asyncio.create_task(_watch())
+            try:
+                return await inner
+            except asyncio.CancelledError:
+                if not inner.done():
+                    inner.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await inner
+                raise
+            finally:
+                if not watcher.done():
+                    watcher.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await watcher
+
+        async def _async_worker() -> None:
+            try:
+                if _is_cancelled():
+                    return
+                with self._precompute_lock:
+                    if self._in_flight_cancel is cancel_event:
+                        self._in_flight_loop = asyncio.get_running_loop()
+                        self._in_flight_task = asyncio.current_task()
+                if (
+                    strategy_val == CompactionStrategy.LLM_SUMMARIZE.value
+                    and self.llm_summarize_fn is not None
+                ):
+                    summary_msg, raw_summary, summary_written = await _await_cancellable(
+                        self._build_llm_async_summary_unit(
+                            older_snapshot,
+                            focus_topic,
+                            used_previous,
+                            prev_summary,
+                            raise_on_error=True,
+                        )
+                    )
+                else:
+                    summary_msg, raw_summary, summary_written = await asyncio.to_thread(
+                        _run_sync_unit
+                    )
+                _store_or_drop(summary_msg, raw_summary, summary_written)
+            except asyncio.CancelledError:
+                logger.debug("Background compaction precompute cancelled")
+            except Exception as exc:
+                if not _is_cancelled():
+                    _record_failure(exc)
+            finally:
+                _cleanup()
+
+        def _thread_worker() -> None:
+            try:
+                if _is_cancelled():
+                    return
+                if (
+                    strategy_val == CompactionStrategy.LLM_SUMMARIZE.value
+                    and self.llm_summarize_fn is not None
+                ):
+                    asyncio.run(_async_worker())
+                    return
+                summary_msg, raw_summary, summary_written = _run_sync_unit()
+                _store_or_drop(summary_msg, raw_summary, summary_written)
+            except Exception as exc:
+                if not _is_cancelled():
+                    _record_failure(exc)
+            finally:
+                _cleanup()
+
+        # Always run on a dedicated daemon worker thread (with its own private
+        # event loop for async summarisers) so per-turn ``asyncio.run()``
+        # shutdowns do not cancel and waste in-flight background summaries.
+        ctx = contextvars.copy_context()
+        thread = threading.Thread(
+            target=ctx.run,
+            args=(_thread_worker,),
+            name="praisonai-compaction-precompute",
+            daemon=True,
+        )
+        with self._precompute_lock:
+            if self._in_flight_cancel is cancel_event:
+                self._in_flight_thread = thread
+        thread.start()
+        return True
+
+    def cancel_precompute(self) -> bool:
+        """Cancel any in-flight background precompute cleanly."""
+        with self._precompute_lock:
+            had_work = self._in_flight_key is not None or self._in_flight_cancel is not None
+            cancel_event = self._in_flight_cancel
+            cancel_sent = self._in_flight_cancel_sent
+            task = self._in_flight_task
+            loop = self._in_flight_loop
+            thread = self._in_flight_thread
+            if cancel_event is not None:
+                cancel_event.set()
+            if thread is not None and thread.is_alive():
+                self._settling_threads.append(thread)
+            self._in_flight_key = None
+            self._in_flight_task = None
+            self._in_flight_loop = None
+            self._in_flight_thread = None
+            self._in_flight_cancel = None
+            self._in_flight_cancel_sent = None
+        if task is not None and not task.done():
+            if cancel_sent is None or not cancel_sent.is_set():
+                if cancel_sent is not None:
+                    cancel_sent.set()
+                try:
+                    if loop is not None and not loop.is_closed():
+                        loop.call_soon_threadsafe(task.cancel)
+                    else:
+                        task.cancel()
+                except RuntimeError:
+                    logger.debug("Precompute loop already closed during cancel", exc_info=True)
+        return had_work
+
+    def wait_for_precompute(self, timeout: Optional[float] = None) -> bool:
+        """Wait for any in-flight or cancelling thread precompute to settle."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._precompute_lock:
+            threads = list(self._settling_threads)
+            if self._in_flight_thread is not None and self._in_flight_thread not in threads:
+                threads.append(self._in_flight_thread)
+        for thread in threads:
+            if thread.is_alive():
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                thread.join(remaining)
+                if thread.is_alive():
+                    return False
+        with self._precompute_lock:
+            self._settling_threads = [th for th in self._settling_threads if th.is_alive()]
+            return self._in_flight_key is None and not self._settling_threads
+
+    async def wait_for_precompute_async(self, timeout: Optional[float] = None) -> bool:
+        """Await any in-flight or cancelling precompute worker thread to settle."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._precompute_lock:
+            threads = list(self._settling_threads)
+            if self._in_flight_thread is not None and self._in_flight_thread not in threads:
+                threads.append(self._in_flight_thread)
+
+        for thread in threads:
+            if thread.is_alive():
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                await asyncio.to_thread(thread.join, remaining)
+                if thread.is_alive():
+                    return False
+
+        with self._precompute_lock:
+            self._settling_threads = [th for th in self._settling_threads if th.is_alive()]
+            return self._in_flight_key is None and not self._settling_threads
+
+    def needs_compaction(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        cache_remaining_seconds: Optional[float] = None,
+        hard_ceiling: Optional[int] = None,
+        now: Optional[float] = None,
+    ) -> bool:
+        """
+        Check if messages need compaction with anti-thrashing and cache-aware protection.
         
         Returns False if:
         - Token count is below threshold and no older inline images exceed max_inline_images
         - We've had too many consecutive low-savings attempts (except deterministic image cleanup)
+        - A fresh prompt cache is active and tokens are still below ``hard_ceiling``
         """
         if self._has_offloadable_images(messages):
             return True
 
         total_tokens = self.count_total_tokens(messages)
-        if total_tokens <= self.max_tokens:
-            return False
-
-        # Anti-thrashing: skip if we've had too many low-savings attempts,
-        # unless the conversation has grown enough to be worth re-testing.
         if self._should_skip_low_savings(total_tokens):
             return False
 
-        return True
+        cache_fresh = self.is_prompt_cache_fresh(
+            cache_remaining_seconds=cache_remaining_seconds, now=now
+        )
+        if hard_ceiling is not None and total_tokens >= hard_ceiling:
+            return True
+
+        if total_tokens > self.max_tokens:
+            if cache_fresh and hard_ceiling is not None and total_tokens < hard_ceiling:
+                return False
+            return True
+
+        # Cache-aware proactive trigger: inside the lead zone, if a tracked
+        # prompt cache is expiring and a precomputed summary is ready, swap it
+        # in now at the cache boundary rather than invalidating a fresh cache.
+        if (
+            self.config.proactive_precompute
+            and self.config.precompute_lead_pct > 0.0
+            and total_tokens >= self.lead_threshold_tokens()
+        ):
+            remaining = self.remaining_cache_lifetime(
+                cache_remaining_seconds=cache_remaining_seconds, now=now
+            )
+            if (
+                remaining is not None
+                and not cache_fresh
+                and self.has_ready_precomputed(messages, proactive=True)
+            ):
+                return True
+
+        return False
 
     #: Growth factor that releases the anti-thrashing guard. A conversation
     #: 25% larger than the one we gave up on is materially different input,
@@ -307,6 +1114,8 @@ class ContextCompactor:
         compacted: List[Dict[str, Any]],
         original_tokens: int,
         tool_results_pruned: int,
+        *,
+        used_precomputed: bool = False,
     ) -> tuple[List[Dict[str, Any]], CompactionResult]:
         """Build the result of a compaction and record what it saved."""
         compacted_tokens = self.count_total_tokens(compacted)
@@ -319,19 +1128,34 @@ class ContextCompactor:
             strategy_used=self.strategy,
             tool_results_pruned=tool_results_pruned,
             previous_summary_reused=getattr(self, '_used_previous_summary', False),
+            used_precomputed=used_precomputed,
             summary=self._extract_summary_text(compacted),
         )
         result.calculate_savings_pct()
         
         # Update anti-thrashing tracking based on actual results
         self._record_savings_outcome(result.savings_pct, original_tokens)
+        if result.was_compacted:
+            self.clear_cache_activity()
+            # Release the background precompute failure cap once a non-degraded
+            # foreground summary succeeds so recovery is not permanent backoff.
+            is_degraded_fallback = any(
+                isinstance(m, dict) and m.get("_fallback") for m in compacted
+            )
+            if not is_degraded_fallback and (
+                used_precomputed or result.summary
+            ):
+                with self._precompute_lock:
+                    self._precompute_failures = 0
         
         return compacted, result
 
     def compact(
         self,
         messages: List[Dict[str, Any]],
-        focus_topic: str = ""
+        focus_topic: str = "",
+        *,
+        proactive: bool = False,
     ) -> tuple[List[Dict[str, Any]], CompactionResult]:
         """
         Compact messages to fit within token limit (synchronous version).
@@ -342,6 +1166,7 @@ class ContextCompactor:
         Args:
             messages: List of messages to compact
             focus_topic: Optional topic to focus on during summarization
+            proactive: Allow swapping a ready precomputed summary inside the lead zone
             
         Returns:
             Tuple of (compacted messages, result)
@@ -352,47 +1177,65 @@ class ContextCompactor:
         original_tokens = self.count_total_tokens(messages)
 
         early_msgs, early_result, processed_messages, tool_results_pruned = (
-            self._preflight_compact(messages, original_tokens, focus_topic)
+            self._preflight_compact(
+                messages, original_tokens, focus_topic, proactive=proactive
+            )
         )
         if early_result is not None:
             return early_msgs, early_result
-        
-        if self.strategy == CompactionStrategy.LLM_SUMMARIZE:
-            if self.llm_summarize_fn:
-                # Route through the canonical sync-to-async bridge so the
-                # user-configured LLM summariser runs identically whether or not
-                # a loop is already running (e.g. an agent hosted in FastAPI,
-                # aiohttp, Jupyter or a bot handler). The naive fallback is kept
-                # only for genuine failures, and is now logged so a silent
-                # degradation in context quality is visible.
-                #
-                # Keep the bridge's bounded default timeout rather than
-                # ``timeout=None`` so a summariser that never completes (a hung
-                # network call that ignores cancellation) falls back to the
-                # naive summary below instead of pinning the caller's thread
-                # indefinitely. ``TimeoutError`` is caught by the ``except`` here.
-                from ..utils.async_bridge import run_coroutine_from_any_context
-                try:
-                    compacted = run_coroutine_from_any_context(
-                        self._llm_summarize_async(processed_messages, focus_topic),
-                    )
-                except Exception:
-                    logger.warning(
-                        "LLM summarisation failed; using naive summary",
-                        exc_info=True,
-                    )
-                    compacted = self._summarize(processed_messages)
-            else:
-                compacted = self._llm_summarize(processed_messages, focus_topic)
+        used_precomputed = False
+        precomputed_msgs = self._try_consume_precomputed(
+            processed_messages, focus_topic, proactive=proactive
+        )
+        if precomputed_msgs is not None:
+            compacted = precomputed_msgs
+            used_precomputed = True
         else:
-            compacted = self._apply_strategy(processed_messages)
-        
-        return self._finish(messages, compacted, original_tokens, tool_results_pruned)
+            self.cancel_precompute()
+            if self.strategy == CompactionStrategy.LLM_SUMMARIZE:
+                if self.llm_summarize_fn:
+                    # Route through the canonical sync-to-async bridge so the
+                    # user-configured LLM summariser runs identically whether or not
+                    # a loop is already running (e.g. an agent hosted in FastAPI,
+                    # aiohttp, Jupyter or a bot handler). The naive fallback is kept
+                    # only for genuine failures, and is now logged so a silent
+                    # degradation in context quality is visible.
+                    #
+                    # Keep the bridge's bounded default timeout rather than
+                    # ``timeout=None`` so a summariser that never completes (a hung
+                    # network call that ignores cancellation) falls back to the
+                    # naive summary below instead of pinning the caller's thread
+                    # indefinitely. ``TimeoutError`` is caught by the ``except`` here.
+                    from ..utils.async_bridge import run_coroutine_from_any_context
+                    try:
+                        compacted = run_coroutine_from_any_context(
+                            self._llm_summarize_async(processed_messages, focus_topic),
+                        )
+                    except Exception:
+                        logger.warning(
+                            "LLM summarisation failed; using naive summary",
+                            exc_info=True,
+                        )
+                        compacted = self._summarize(processed_messages)
+                else:
+                    compacted = self._llm_summarize(processed_messages, focus_topic)
+            else:
+                compacted = self._apply_strategy(processed_messages)
+
+        return self._finish(
+            messages,
+            compacted,
+            original_tokens,
+            tool_results_pruned,
+            used_precomputed=used_precomputed,
+        )
 
     async def compact_async(
         self,
         messages: List[Dict[str, Any]],
-        focus_topic: str = ""
+        focus_topic: str = "",
+        *,
+        proactive: bool = False,
     ) -> tuple[List[Dict[str, Any]], CompactionResult]:
         """
         Compact messages to fit within token limit (asynchronous version).
@@ -400,6 +1243,7 @@ class ContextCompactor:
         Args:
             messages: List of messages to compact
             focus_topic: Optional topic to focus on during summarization
+            proactive: Allow swapping a ready precomputed summary inside the lead zone
             
         Returns:
             Tuple of (compacted messages, result)
@@ -410,17 +1254,33 @@ class ContextCompactor:
         original_tokens = self.count_total_tokens(messages)
 
         early_msgs, early_result, processed_messages, tool_results_pruned = (
-            self._preflight_compact(messages, original_tokens, focus_topic)
+            self._preflight_compact(
+                messages, original_tokens, focus_topic, proactive=proactive
+            )
         )
         if early_result is not None:
             return early_msgs, early_result
-        
-        if self.strategy == CompactionStrategy.LLM_SUMMARIZE:
-            compacted = await self._llm_summarize_async(processed_messages, focus_topic)
+        used_precomputed = False
+        precomputed_msgs = self._try_consume_precomputed(
+            processed_messages, focus_topic, proactive=proactive
+        )
+        if precomputed_msgs is not None:
+            compacted = precomputed_msgs
+            used_precomputed = True
         else:
-            compacted = self._apply_strategy(processed_messages)
-        
-        return self._finish(messages, compacted, original_tokens, tool_results_pruned)
+            self.cancel_precompute()
+            if self.strategy == CompactionStrategy.LLM_SUMMARIZE:
+                compacted = await self._llm_summarize_async(processed_messages, focus_topic)
+            else:
+                compacted = self._apply_strategy(processed_messages)
+
+        return self._finish(
+            messages,
+            compacted,
+            original_tokens,
+            tool_results_pruned,
+            used_precomputed=used_precomputed,
+        )
 
     def _extract_summary_text(self, compacted: List[Dict[str, Any]]) -> str:
         """Surface the summary text produced by summarizing strategies.
@@ -521,6 +1381,8 @@ class ContextCompactor:
         messages: List[Dict[str, Any]],
         original_tokens: int,
         focus_topic: str,
+        *,
+        proactive: bool = False,
     ) -> Tuple[
         Optional[List[Dict[str, Any]]],
         Optional[CompactionResult],
@@ -529,8 +1391,15 @@ class ContextCompactor:
     ]:
         has_image_overflow = self._has_offloadable_images(messages)
         tokens_fit = original_tokens <= self.max_tokens
+        allow_proactive_swap = (
+            proactive
+            and tokens_fit
+            and not has_image_overflow
+            and original_tokens >= self.lead_threshold_tokens()
+            and self.has_ready_precomputed(messages, focus_topic=focus_topic, proactive=True)
+        )
 
-        if tokens_fit and not has_image_overflow:
+        if tokens_fit and not has_image_overflow and not allow_proactive_swap:
             result = CompactionResult(
                 original_tokens=original_tokens,
                 compacted_tokens=original_tokens,
@@ -554,7 +1423,7 @@ class ContextCompactor:
             result.calculate_savings_pct()
             return messages, result, messages, 0
 
-        image_cleanup_only = tokens_fit or skip_low_savings
+        image_cleanup_only = (tokens_fit and not allow_proactive_swap) or skip_low_savings
         processed_messages, tool_results_pruned = self._prepare_tool_results(
             messages, prune_tool_text=not image_cleanup_only,
         )
@@ -575,12 +1444,16 @@ class ContextCompactor:
                 was_skipped_due_to_low_savings=skip_low_savings,
             )
             result.calculate_savings_pct()
+            if tool_results_pruned > 0 or result.was_compacted:
+                self.clear_cache_activity()
             return processed_messages, result, processed_messages, tool_results_pruned
 
         prune_result = self._default_prune_result(
             processed_messages, tool_results_pruned, original_tokens, focus_topic
         )
         if prune_result is not None:
+            if tool_results_pruned > 0 or prune_result.was_compacted:
+                self.clear_cache_activity()
             return processed_messages, prune_result, processed_messages, tool_results_pruned
 
         return None, None, processed_messages, tool_results_pruned
@@ -938,44 +1811,12 @@ class ContextCompactor:
     
     def _summarize(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Summarize old messages (simplified version)."""
-        result = []
-        
-        # Keep system messages
-        system_msgs, other_msgs = self._split_preserved_system(messages)
-        
-        result.extend(system_msgs)
-        
-        # Choose the recent/older boundary by count, then snap it so a
-        # tool_calls message and its result are never split across it.
-        # Keep at least the newest message even when preserve_recent=0,
-        # as _truncate does, so the current user turn is never summarised away.
-        keep = max(self.preserve_recent, 1)
-        if len(other_msgs) > keep:
-            cut = self._snap_to_pair_boundary(other_msgs, len(other_msgs) - keep)
-        else:
-            cut = 0
-        recent = other_msgs[cut:]
-        older = other_msgs[:cut]
-        
-        if older:
-            # Create a simple summary
-            summary_parts = []
-            for msg in older:
-                role = msg.get("role", "unknown")
-                content = msg.get("content", "")
-                if isinstance(content, str) and content:
-                    # Take first 100 chars
-                    summary_parts.append(f"{role}: {content[:100]}...")
-            
-            if summary_parts:
-                summary = "[Previous conversation summary]\n" + "\n".join(summary_parts[:5])
-                result.append({
-                    "role": "system",
-                    "content": summary
-                })
-        
-        result.extend(recent)
-        
+        system_msgs, other_msgs, cut, older, _ = self._split_for_summary(messages)
+        result = list(system_msgs)
+        summary_msg = self._build_naive_summary_message(older)
+        if summary_msg is not None:
+            result.append(summary_msg)
+        result.extend(other_msgs[cut:])
         return result
     
     def _smart_compact(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1073,72 +1914,6 @@ class ContextCompactor:
             out.append(m)
         return out
 
-    def _summary_split(
-        self, messages: List[Dict[str, Any]]
-    ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """Split messages into (system, to summarize, recent) for an LLM_SUMMARIZE pass."""
-        self._used_previous_summary = False
-        
-        # Keep system messages
-        system_msgs, other_msgs = self._split_preserved_system(messages)
-        
-        # Keep recent messages, snapping the boundary so tool_calls/result
-        # pairs are never split across the recent/older divide.
-        # Keep at least the newest message even when preserve_recent=0.
-        keep = max(self.preserve_recent, 1)
-        if len(other_msgs) > keep:
-            recent_cut = self._snap_to_pair_boundary(
-                other_msgs, len(other_msgs) - keep
-            )
-        else:
-            recent_cut = 0
-        recent = other_msgs[recent_cut:]
-        
-        # Determine what to summarize
-        total_original_messages = len(messages)
-        if (self.config.enable_iterative_summary and 
-            self._previous_summary and 
-            total_original_messages > self._previous_summary_global_idx):
-            # Iterative: summarize only new messages since previous summary
-            # Calculate how many old messages to summarize based on global position
-            messages_since_summary = total_original_messages - self._previous_summary_global_idx
-            new_older_messages = max(0, messages_since_summary - keep)
-            if new_older_messages > 0:
-                older = other_msgs[-messages_since_summary:recent_cut]
-            else:
-                older = []
-            self._used_previous_summary = True
-        else:
-            # Fresh summary: summarize all older messages (kept in sync with the
-            # snapped recent boundary so a tool pair is never split)
-            older = other_msgs[:recent_cut]
-            self._used_previous_summary = False
-        
-        return system_msgs, older, recent
-
-    @staticmethod
-    def _naive_summary(older: List[Dict[str, Any]], reason: str) -> List[Dict[str, Any]]:
-        """Return the fallback summary as one message, or none without any content."""
-        summary_parts = []
-        for msg in older:
-            role = msg.get("role", "unknown")
-            content = str(msg.get("content", ""))
-            if content:
-                summary_parts.append(f"[{role}]: {content[:150]}...")
-        
-        if not summary_parts:
-            return []
-        return [{
-            "role": "system",
-            "content": (
-                f"[Compacted conversation history - {reason}]\n"
-                + "\n".join(summary_parts[:10])
-            ),
-            "_compacted": True,
-            "_original_count": len(older),
-            "_fallback": True,
-        }]
-
     def _llm_summarize(self, messages: List[Dict[str, Any]], focus_topic: str = "") -> List[Dict[str, Any]]:
         """
         Use LLM to summarize older messages with iterative support.
@@ -1151,76 +1926,27 @@ class ContextCompactor:
             messages: List of messages to compact
             focus_topic: Optional topic to focus on during summarization
         """
-        result, to_summarize, recent = self._summary_split(messages)
-        summary_written = False
-        
-        if to_summarize or self._previous_summary:
-            # Build summary content
-            summary_parts = []
-            
-            # Include previous summary if doing iterative summarization
-            if self._used_previous_summary and self._previous_summary:
-                summary_parts.append(f"[Previous Summary]: {self._previous_summary}")
-                summary_parts.append("[New Activity]:")
-            
-            # Add new messages to summarize
-            for msg in to_summarize:
-                role = msg.get("role", "unknown")
-                content = msg.get("content", "")
-                if isinstance(content, str) and content:
-                    # Extract key information with focus consideration
-                    if focus_topic and focus_topic.lower() in content.lower():
-                        # Prioritize content related to focus topic
-                        summary_parts.append(f"[{role}] *FOCUS*: {content[:200]}...")
-                    else:
-                        summary_parts.append(f"[{role}]: {content[:150]}...")
-            
-            if summary_parts:
-                focus_hint = f"\nFocus on: {focus_topic}" if focus_topic else ""
-                
-                if self._used_previous_summary:
-                    summary = (
-                        f"[Iterative conversation summary - update with new activity{focus_hint}]\n"
-                        + "\n".join(summary_parts[:15])
-                    )
-                else:
-                    summary = (
-                        f"[Compacted conversation history - summarize key points{focus_hint}]\n"
-                        + "\n".join(summary_parts[:10])
-                    )
-                
-                # Apply anti-injection prefix if configured
-                if hasattr(self.config, 'compaction_prefix') and self.config.compaction_prefix:
-                    summary = f"{self.config.compaction_prefix}\n\n{summary}"
-                
-                summary_msg = {
-                    "role": "system",
-                    "content": summary,
-                    "_compacted": True,
-                    "_original_count": len(to_summarize),
-                    "_iterative": self._used_previous_summary,
-                    "_focus_topic": focus_topic
-                }
-                result.append(summary_msg)
-                
-                # Remember the summary text for the next iterative pass. The
-                # global baseline is set below against the *returned* list length
-                # (see the note there) — not len(messages) — so the next call's
-                # `messages_since_summary` counts only genuinely new turns.
-                self._previous_summary = summary
-                summary_written = True
-        
+        system_msgs, other_msgs, recent_cut, to_summarize, used_previous = (
+            self._split_for_summary(messages)
+        )
+        self._used_previous_summary = used_previous
+        recent = other_msgs[recent_cut:]
+
+        result = list(system_msgs)
+        summary_msg, raw_summary, summary_written = self._build_llm_sync_summary_unit(
+            to_summarize,
+            focus_topic,
+            used_previous,
+            self._previous_summary if used_previous else None,
+        )
+        if summary_msg is not None:
+            result.append(summary_msg)
         result.extend(recent)
-        if summary_written:
-            # Baseline for the NEXT iterative pass must be the length of the
-            # compacted list we actually return (system + summary + recent),
-            # NOT len(messages) of the pre-compaction input. Using the input
-            # length made the iterative branch compare two differently-based
-            # lengths, so later passes sliced the wrong window and silently
-            # dropped intervening conversation turns. The kept recent tail
-            # is not in the summary, so the baseline stops before it; the
-            # next pass then summarizes those messages once they leave the
-            # tail instead of dropping them.
+        if summary_written and self.config.enable_iterative_summary:
+            self._previous_summary = raw_summary
+            # Baseline for the NEXT iterative pass is the length of the
+            # compacted list we return (system + summary + recent) minus the
+            # kept recent tail, NOT len(messages) of the pre-compaction input.
             self._previous_summary_global_idx = len(result) - len(recent)
         return result
 
@@ -1235,87 +1961,26 @@ class ContextCompactor:
             messages: List of messages to compact
             focus_topic: Optional topic to focus on during summarization
         """
-        result, older, recent = self._summary_split(messages)
-        summary_written = False
-        
-        if older and self.llm_summarize_fn:
-            try:
-                # Format messages for summarization using protocol
-                if self.message_formatter:
-                    history_text = self.message_formatter.format_for_summary(older)
-                else:
-                    from ..context.tokens import _INLINE_IMAGE_TYPES
+        system_msgs, other_msgs, recent_cut, older, used_previous = (
+            self._split_for_summary(messages)
+        )
+        self._used_previous_summary = used_previous
+        recent = other_msgs[recent_cut:]
 
-                    summary_messages = []
-                    for message in older:
-                        content = message.get("content")
-                        if isinstance(content, list):
-                            content = [
-                                {"type": "text", "text": "[inline image]"}
-                                if isinstance(part, dict) and part.get("type") in _INLINE_IMAGE_TYPES
-                                else part
-                                for part in content
-                            ]
-                            message = {**message, "content": content}
-                        summary_messages.append(message)
-                    history_text = str(summary_messages)
-                
-                # Create summarization prompt that preserves important information
-                focus_hint = f" Focus especially on: {focus_topic}." if focus_topic else ""
-                iterative_hint = ""
-                if self._used_previous_summary and self._previous_summary:
-                    iterative_hint = f"\n\n[Previous Summary]: {self._previous_summary}\n[New Activity to Add]:"
-                
-                prompt = (
-                    "Summarise the following conversation history. Preserve verbatim: "
-                    "all file paths, IDs, hashes, URLs, task references, error messages, "
-                    "tool outputs, and the user's requests. Be concise but complete. "
-                    f"Focus on facts and actions taken, not general conversation.{focus_hint}"
-                    f"{iterative_hint}\n\n{history_text}"
-                )
-                
-                # Call the LLM for summarization
-                summary = await self.llm_summarize_fn(prompt)
-                
-                # Add the LLM-generated summary as a system message
-                summary_content = summary
-                if self._used_previous_summary:
-                    summary_content = f"[Iterative conversation summary]\n{summary}"
-                else:
-                    summary_content = f"[Previous conversation summary]\n{summary}"
-                
-                result.append({
-                    "role": "system",
-                    "content": summary_content,
-                    "_compacted": True,
-                    "_original_count": len(older),
-                    "_llm_generated": True,
-                    "_iterative": self._used_previous_summary,
-                    "_focus_topic": focus_topic
-                })
-                
-                # Remember the summary text for the next iterative pass. The
-                # global baseline is set against the *returned* list length
-                # below (not len(messages)) so later passes count only new turns
-                # and never drop intervening conversation from the result.
-                self._previous_summary = summary
-                summary_written = True
-            except Exception as e:
-                # Fallback to naive summarization if LLM call fails
-                logger.warning(f"LLM summarization failed, falling back to naive: {e}")
-                result.extend(self._naive_summary(older, "LLM summarization failed"))
-        elif older:
-            # Fallback to naive summarization if no LLM function
-            result.extend(self._naive_summary(older, "no LLM function"))
-        
+        result = list(system_msgs)
+        summary_msg, raw_summary, summary_written = await self._build_llm_async_summary_unit(
+            older,
+            focus_topic,
+            used_previous,
+            self._previous_summary if used_previous else None,
+        )
+        if summary_msg is not None:
+            result.append(summary_msg)
         result.extend(recent)
-        if summary_written:
+        if summary_written and self.config.enable_iterative_summary:
+            self._previous_summary = raw_summary
             # Baseline for the NEXT iterative pass is the length of the
-            # compacted list we return, not len(messages) of the input, so
-            # subsequent passes summarize (not silently drop) new turns. The
-            # baseline stops before the kept recent tail, which the summary
-            # does not cover, so the next pass summarizes it once it leaves
-            # the tail.
+            # compacted list we return minus the kept recent tail.
             self._previous_summary_global_idx = len(result) - len(recent)
         return result
 
@@ -1364,6 +2029,7 @@ class ContextCompactor:
                 "anti_injection_enabled": bool(self.config.compaction_prefix),
                 "structured_template": self.config.structured_template,
                 "iterative_update": self.config.iterative_update,
-                "has_previous_summary": self._previous_summary is not None
+                "has_previous_summary": self._previous_summary is not None,
+                "has_precomputed_summary": self._precomputed is not None,
             }
         }

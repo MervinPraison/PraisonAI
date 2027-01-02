@@ -3059,6 +3059,161 @@ class ChatMixin:
         
         return policy, budget_result
 
+    def _active_compaction_cancel_token(self):
+        """Return the active turn's cancel token, falling back to interrupt_controller."""
+        turn = _active_turn_cancel.get()
+        if turn is not None and turn[0] is self and turn[1] is not None:
+            return turn[1]
+        return getattr(self, "interrupt_controller", None)
+
+    def _reset_cached_compactors(self) -> None:
+        """Cancel and clear per-agent cached compactors (e.g. on clear_history)."""
+        for slot in ("_budget_compactor", "_explicit_compactor"):
+            compactor = getattr(self, slot, None)
+            if compactor is not None:
+                cancel = getattr(compactor, "cancel_precompute", None)
+                if cancel is not None:
+                    cancel()
+            self.__dict__.pop(slot, None)
+            self.__dict__.pop(f"{slot}_key", None)
+
+    def _proactive_compaction_config(self):
+        """Return the opted-in proactive compaction setting, or None when disabled."""
+        execution_cfg = getattr(self, "execution", None)
+        setting = (
+            getattr(execution_cfg, "proactive_compaction", False)
+            if execution_cfg is not None
+            else False
+        )
+        return setting if setting else None
+
+    def _get_or_create_compactor(
+        self,
+        *,
+        max_tokens: int,
+        target_tokens: Optional[int] = None,
+        preserve_recent: Optional[int] = None,
+        strategy: Any = None,
+        llm_summarize_fn: Any = None,
+        slot: str = "_agent_compactor",
+    ):
+        """Create a compactor; reuse across turns only when proactive compaction is opted in."""
+        from ..compaction import ContextCompactor
+        from ..compaction.strategy import CompactionStrategy
+
+        resolved_strategy = strategy if strategy is not None else CompactionStrategy.TRUNCATE
+        ctor_kwargs: Dict[str, Any] = {"max_tokens": max_tokens}
+        if target_tokens is not None:
+            ctor_kwargs["target_tokens"] = target_tokens
+        if preserve_recent is not None:
+            ctor_kwargs["preserve_recent"] = preserve_recent
+        if strategy is not None:
+            ctor_kwargs["strategy"] = resolved_strategy
+        if llm_summarize_fn is not None or slot == "_explicit_compactor":
+            ctor_kwargs["llm_summarize_fn"] = llm_summarize_fn
+
+        proactive_cfg = self._proactive_compaction_config()
+        if proactive_cfg is None:
+            # Default (opt-in off): drop any stale cached compactor and return a
+            # fresh instance, preserving baseline behavior with zero shared state.
+            old = self.__dict__.pop(slot, None)
+            self.__dict__.pop(f"{slot}_key", None)
+            if old is not None:
+                cancel = getattr(old, "cancel_precompute", None)
+                if cancel is not None:
+                    cancel()
+            return ContextCompactor(**ctor_kwargs)
+
+        strategy_val = (
+            resolved_strategy.value
+            if isinstance(resolved_strategy, CompactionStrategy)
+            else str(resolved_strategy)
+        )
+        proactive_key = (
+            True
+            if proactive_cfg is True
+            else (
+                getattr(proactive_cfg, "precompute_lead_pct", None),
+                getattr(proactive_cfg, "prompt_cache_ttl_seconds", None),
+                getattr(proactive_cfg, "cache_margin_seconds", None),
+                getattr(proactive_cfg, "max_precompute_failures", None),
+            )
+        )
+        key = (
+            ContextCompactor,
+            max_tokens,
+            target_tokens,
+            preserve_recent,
+            strategy_val,
+            llm_summarize_fn is not None,
+            proactive_key,
+        )
+        cache_attr = f"{slot}_key"
+        compactor = getattr(self, slot, None)
+        if compactor is None or getattr(self, cache_attr, None) != key:
+            if compactor is not None:
+                cancel = getattr(compactor, "cancel_precompute", None)
+                if cancel is not None:
+                    cancel()
+            compactor = ContextCompactor(**ctor_kwargs)
+            cfg = getattr(compactor, "config", None)
+            if cfg is not None:
+                cfg.proactive_precompute = True
+                if proactive_cfg is not True:
+                    for attr in (
+                        "precompute_lead_pct",
+                        "prompt_cache_ttl_seconds",
+                        "cache_margin_seconds",
+                        "max_precompute_failures",
+                    ):
+                        if hasattr(proactive_cfg, attr):
+                            setattr(cfg, attr, getattr(proactive_cfg, attr))
+                # Never carry iterative summary state across turns on a cached
+                # compactor: callers like BotSessionManager swap or replace
+                # chat_history directly between users/sessions.
+                cfg.enable_iterative_summary = False
+            if hasattr(compactor, "_previous_summary"):
+                compactor._previous_summary = None
+            if hasattr(compactor, "_previous_summary_global_idx"):
+                compactor._previous_summary_global_idx = 0
+            setattr(self, slot, compactor)
+            setattr(self, cache_attr, key)
+        elif llm_summarize_fn is not None:
+            compactor.llm_summarize_fn = llm_summarize_fn
+        return compactor
+
+    def _maybe_precompute_for_budget(self, messages, budget_result, policy) -> None:
+        """Schedule off-critical-path summary precomputation when opted in and approaching trigger_at."""
+        if self._proactive_compaction_config() is None:
+            return
+        from ..compaction.strategy import CompactionStrategy as LegacyStrategy
+
+        strategy = LegacyStrategy.from_policy_value(policy.strategy.value)
+        if strategy not in (LegacyStrategy.SUMMARIZE, LegacyStrategy.LLM_SUMMARIZE):
+            return
+        effective_trigger = budget_result.details.get("effective_trigger", policy.trigger_at)
+        _execution_cfg = getattr(self, 'execution', None)
+        max_tokens = getattr(_execution_cfg, 'max_context_tokens', None) if _execution_cfg else None
+        if max_tokens is None:
+            max_tokens = int(budget_result.available_tokens * 0.9)
+        compactor = self._get_or_create_compactor(
+            max_tokens=max_tokens,
+            target_tokens=int(max_tokens * policy.target_utilization),
+            preserve_recent=policy.preserve_last_n_turns,
+            strategy=strategy,
+            slot="_budget_compactor",
+        )
+        cfg = getattr(compactor, "config", None)
+        if cfg is None or not getattr(cfg, "proactive_precompute", False):
+            return
+        lead_trigger = effective_trigger * (1.0 - cfg.precompute_lead_pct)
+        if budget_result.utilization >= lead_trigger and hasattr(compactor, "precompute"):
+            compactor.precompute(
+                messages,
+                cancel_token=self._active_compaction_cancel_token(),
+                force=True,
+            )
+
     def _compute_context_budget_and_route(self, messages, tools=None, system_prompt=None):
         """
         Compute context budget and determine proactive route BEFORE LLM call.
@@ -3078,9 +3233,11 @@ class ChatMixin:
         
         # Handle the routing decision
         if budget_result.route == _route_enum.FITS:
+            if budget_result.utilization >= 0.5:
+                self._maybe_precompute_for_budget(messages, budget_result, policy)
             return _route_enum.FITS, messages
-        
-        from ..compaction import ContextCompactor
+
+        from ..compaction.strategy import CompactionStrategy as LegacyStrategy
         
         # Need some form of compaction - get max tokens for compactor
         _execution_cfg = getattr(self, 'execution', None)
@@ -3089,11 +3246,13 @@ class ChatMixin:
             # Use 90% of available tokens as max to leave room for output
             max_tokens = int(budget_result.available_tokens * 0.9)
         
-        # Create compactor with policy-driven settings
-        compactor = ContextCompactor(
+        # Reuse compactor with policy-driven settings so precomputed summaries swap in
+        compactor = self._get_or_create_compactor(
             max_tokens=max_tokens,
             target_tokens=int(max_tokens * policy.target_utilization),
-            preserve_recent=policy.preserve_last_n_turns
+            preserve_recent=policy.preserve_last_n_turns,
+            strategy=LegacyStrategy.from_policy_value(policy.strategy.value),
+            slot="_budget_compactor",
         )
         
         # Apply compaction based on route
@@ -3353,9 +3512,11 @@ class ChatMixin:
         
         # Handle the routing decision
         if budget_result.route == _route_enum.FITS:
+            if budget_result.utilization >= 0.5:
+                self._maybe_precompute_for_budget(messages, budget_result, policy)
             return _route_enum.FITS, messages
-        
-        from ..compaction import ContextCompactor
+
+        from ..compaction.strategy import CompactionStrategy as LegacyStrategy
         
         # Need some form of compaction - get max tokens for compactor
         _execution_cfg = getattr(self, 'execution', None)
@@ -3364,11 +3525,13 @@ class ChatMixin:
             # Use 90% of available tokens as max to leave room for output
             max_tokens = int(budget_result.available_tokens * 0.9)
         
-        # Create compactor with policy-driven settings
-        compactor = ContextCompactor(
+        # Reuse compactor with policy-driven settings so precomputed summaries swap in
+        compactor = self._get_or_create_compactor(
             max_tokens=max_tokens,
             target_tokens=int(max_tokens * policy.target_utilization),
-            preserve_recent=policy.preserve_last_n_turns
+            preserve_recent=policy.preserve_last_n_turns,
+            strategy=LegacyStrategy.from_policy_value(policy.strategy.value),
+            slot="_budget_compactor",
         )
         
         # Apply compaction based on route
@@ -10328,7 +10491,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return False
             
         try:
-            from ..compaction import ContextCompactor
             from ..compaction.strategy import CompactionStrategy
             
             _max_tok = self._resolve_compaction_max_tokens(_execution_cfg)
@@ -10342,13 +10504,21 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
                 except Exception as e:
                     logger.warning(f"Failed to create LLM summarize function: {e}")
             
-            _compactor = ContextCompactor(
+            _compactor = self._get_or_create_compactor(
                 max_tokens=_max_tok,
                 strategy=_strategy,
-                llm_summarize_fn=_llm_fn
+                llm_summarize_fn=_llm_fn,
+                slot="_explicit_compactor",
             )
             
             if not _compactor.needs_compaction(messages):
+                if self._proactive_compaction_config() is not None:
+                    should_pre = getattr(_compactor, "should_precompute", None)
+                    if should_pre is not None and should_pre(messages):
+                        _compactor.precompute(
+                            messages,
+                            cancel_token=self._active_compaction_cancel_token(),
+                        )
                 return False
                 
             # Execute BEFORE_COMPACTION hook
@@ -10421,7 +10591,6 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             return False
             
         try:
-            from ..compaction import ContextCompactor
             from ..compaction.strategy import CompactionStrategy
             
             _max_tok = self._resolve_compaction_max_tokens(_execution_cfg)
@@ -10429,19 +10598,32 @@ Output MUST be JSON with 'reflection' and 'satisfactory'.
             
             # Create LLM summarization function if strategy is LLM_SUMMARIZE
             _llm_fn = None
+            _proactive_enabled = self._proactive_compaction_config() is not None
             if _strategy == CompactionStrategy.LLM_SUMMARIZE:
                 try:
-                    _llm_fn = self._create_llm_summarize_function()
+                    _llm_fn = (
+                        self._create_llm_summarize_function(sync_rate_limit=True)
+                        if _proactive_enabled
+                        else self._create_llm_summarize_function()
+                    )
                 except Exception as e:
                     logger.warning(f"Failed to create LLM summarize function: {e}")
             
-            _compactor = ContextCompactor(
+            _compactor = self._get_or_create_compactor(
                 max_tokens=_max_tok,
                 strategy=_strategy,
-                llm_summarize_fn=_llm_fn
+                llm_summarize_fn=_llm_fn,
+                slot="_explicit_compactor",
             )
             
             if not _compactor.needs_compaction(messages):
+                if self._proactive_compaction_config() is not None:
+                    should_pre = getattr(_compactor, "should_precompute", None)
+                    if should_pre is not None and should_pre(messages):
+                        _compactor.precompute(
+                            messages,
+                            cancel_token=self._active_compaction_cancel_token(),
+                        )
                 return False
                 
             # Execute BEFORE_COMPACTION hook

@@ -762,6 +762,8 @@ class Agent(TurnModelMixin, GoalLoopMixin, SteeringMixin, SandboxMixin, SkillRev
                 failover_manager = getattr(self, "_failover_manager", None)
                 if failover_manager is not None:
                     params["failover_manager"] = failover_manager
+                if getattr(getattr(self, "execution", None), "proactive_compaction", False):
+                    params.setdefault("cache_aware_compaction", True)
                 self._llm_instance = LLM(**params)
             except ImportError as e:
                 raise ImportError(
@@ -2791,8 +2793,11 @@ Your Role: {self.role}
                 continue
             elif k == "_in_skill_review":
                 object.__setattr__(result, k, False)  # the copy runs no review yet
-            elif k in ("_active_turn_token", "_turns_in_flight"):
-                # A clone starts outside the source agent's running turn.
+            elif k in ("_active_turn_token", "_turns_in_flight",
+                       "_budget_compactor", "_budget_compactor_key",
+                       "_explicit_compactor", "_explicit_compactor_key"):
+                # A clone starts outside the source agent's running turn and
+                # rebuilds transient compaction/precompute state lazily.
                 continue
             elif k in ("_Agent__hook_runner", "_Agent__openai_client",
                        "_unified_dispatcher", "_base_unified_dispatcher"):
@@ -2883,9 +2888,17 @@ Your Role: {self.role}
         """
         import copy
         fork = copy.copy(self)
-        # Its own turn locks too: with the source's, the branches would run one by one.
-        for lock in ("_turn_lock", "_turn_loop_locks"):
-            fork.__dict__.pop(lock, None)
+        # Its own turn locks and compaction caches: branches must not serialize
+        # on the source's locks or share iterative/precomputed summaries.
+        for attr in (
+            "_turn_lock",
+            "_turn_loop_locks",
+            "_budget_compactor",
+            "_budget_compactor_key",
+            "_explicit_compactor",
+            "_explicit_compactor_key",
+        ):
+            fork.__dict__.pop(attr, None)
         fork.__dict__.setdefault("_fork_of", self)  # a handoff tool is bound to the source
         # Memory connections and approvals stay the source's: a collected fork must not release them.
         fork._closed = True
