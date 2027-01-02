@@ -12,7 +12,7 @@ import inspect
 import logging
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Generic, List, Optional, Tuple, TypeVar, Union
 
 logger = logging.getLogger(__name__)
 
@@ -160,13 +160,94 @@ class MCPPromptDefinition:
         }
 
 
-class MCPToolRegistry:
-    """Registry for MCP tools."""
-    
-    def __init__(self):
-        self._tools: Dict[str, MCPToolDefinition] = {}
+def _page(items: List[Any], cursor: Optional[str], page_size: int) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """Return the schemas of one page and the next cursor (MCP 2025-11-25)."""
+    total = len(items)
+    offset = 0
+    if cursor:
+        offset, _ = decode_cursor(cursor)
+        if offset < 0 or offset >= total:
+            raise ValueError(f"Invalid cursor: offset {offset} out of range")
+    end = min(offset + min(page_size, MAX_PAGE_SIZE), total)
+    schemas = [item.to_mcp_schema() for item in items[offset:end]]
+    return schemas, encode_cursor(end) if end < total else None
+
+
+_Definition = TypeVar("_Definition", MCPToolDefinition, MCPResourceDefinition, MCPPromptDefinition)
+
+
+class _LazyRegistry(Generic[_Definition]):
+    """Loaders that run once, and the reads shared by tools, resources and prompts."""
+
+    #: Name of the instance attribute that holds the definitions by key. It is
+    #: looked up on every read because callers may replace the dictionary.
+    _items_attr: str
+
+    def __init__(self) -> None:
+        setattr(self, self._items_attr, {})
         self._lazy_loaders: List[Callable[[], None]] = []
         self._lock = threading.RLock()
+
+    def register_lazy(self, loader: Callable[[], None]) -> None:
+        """Register a lazy loader that will be called before the first read."""
+        with self._lock:
+            self._lazy_loaders.append(loader)
+
+    def _ensure_loaded(self) -> None:
+        """Ensure all lazy loaders have been called (thread-safe, run-once)."""
+        with self._lock:
+            # Swap out pending loaders atomically so concurrent callers don't
+            # iterate a list being cleared underneath them or double-run loaders.
+            pending, self._lazy_loaders = self._lazy_loaders, []
+            # Run loaders while holding the (re-entrant) lock so a concurrent
+            # caller blocks until loading completes instead of observing an
+            # empty/partial registry mid-load.
+            for loader in pending:
+                try:
+                    loader()
+                except Exception as e:
+                    logger.warning(f"Lazy loader failed: {e}")
+
+    def _get(self, key: str) -> Optional[_Definition]:
+        """Load, then look up one definition by its key."""
+        self._ensure_loaded()
+        return getattr(self, self._items_attr).get(key)
+
+    def list_all(self) -> List[_Definition]:
+        """List all registered definitions."""
+        self._ensure_loaded()
+        return list(getattr(self, self._items_attr).values())
+
+    def list_schemas(self) -> List[Dict[str, Any]]:
+        """List the MCP schemas of all definitions."""
+        return [item.to_mcp_schema() for item in self.list_all()]
+
+    def list_paginated(
+        self,
+        cursor: Optional[str] = None,
+        page_size: int = DEFAULT_PAGE_SIZE,
+    ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        """
+        List schemas with pagination per MCP 2025-11-25 spec.
+
+        Args:
+            cursor: Opaque cursor from previous response
+            page_size: Number of items per page (server-determined, max 100)
+
+        Returns:
+            Tuple of (schemas list, nextCursor or None if no more results)
+
+        Raises:
+            ValueError: If cursor is invalid
+        """
+        return _page(self.list_all(), cursor, page_size)
+
+
+class MCPToolRegistry(_LazyRegistry[MCPToolDefinition]):
+    """Registry for MCP tools."""
+
+    _items_attr = "_tools"
+    _tools: Dict[str, MCPToolDefinition]
     
     def register(
         self,
@@ -201,30 +282,9 @@ class MCPToolRegistry:
         )
         logger.debug(f"Registered MCP tool: {name}")
     
-    def register_lazy(self, loader: Callable[[], None]) -> None:
-        """Register a lazy loader that will be called before listing tools."""
-        with self._lock:
-            self._lazy_loaders.append(loader)
-    
-    def _ensure_loaded(self) -> None:
-        """Ensure all lazy loaders have been called (thread-safe, run-once)."""
-        with self._lock:
-            # Swap out pending loaders atomically so concurrent callers don't
-            # iterate a list being cleared underneath them or double-run loaders.
-            pending, self._lazy_loaders = self._lazy_loaders, []
-            # Run loaders while holding the (re-entrant) lock so a concurrent
-            # caller blocks until loading completes instead of observing an
-            # empty/partial registry mid-load.
-            for loader in pending:
-                try:
-                    loader()
-                except Exception as e:
-                    logger.warning(f"Lazy loader failed: {e}")
-    
     def get(self, name: str) -> Optional[MCPToolDefinition]:
         """Get a tool by name."""
-        self._ensure_loaded()
-        return self._tools.get(name)
+        return self._get(name)
 
     def keep_only(self, patterns: List[str]) -> int:
         """Drop every tool whose name matches none of ``patterns`` (globs).
@@ -241,58 +301,6 @@ class MCPToolRegistry:
                 if any(fnmatch.fnmatchcase(n, p) for p in patterns)
             }
             return len(self._tools)
-    
-    def list_all(self) -> List[MCPToolDefinition]:
-        """List all registered tools."""
-        self._ensure_loaded()
-        return list(self._tools.values())
-    
-    def list_schemas(self) -> List[Dict[str, Any]]:
-        """List all tool schemas."""
-        return [tool.to_mcp_schema() for tool in self.list_all()]
-    
-    def list_paginated(
-        self,
-        cursor: Optional[str] = None,
-        page_size: int = DEFAULT_PAGE_SIZE,
-    ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-        """
-        List tool schemas with pagination per MCP 2025-11-25 spec.
-        
-        Args:
-            cursor: Opaque cursor from previous response
-            page_size: Number of items per page (server-determined, max 100)
-            
-        Returns:
-            Tuple of (tools list, nextCursor or None if no more results)
-            
-        Raises:
-            ValueError: If cursor is invalid
-        """
-        all_tools = self.list_all()
-        total = len(all_tools)
-        
-        # Decode cursor to get offset
-        offset = 0
-        if cursor:
-            offset, _ = decode_cursor(cursor)
-            if offset < 0 or offset >= total:
-                raise ValueError(f"Invalid cursor: offset {offset} out of range")
-        
-        # Clamp page size
-        page_size = min(page_size, MAX_PAGE_SIZE)
-        
-        # Get page
-        end = min(offset + page_size, total)
-        page = all_tools[offset:end]
-        schemas = [tool.to_mcp_schema() for tool in page]
-        
-        # Generate next cursor if more results
-        next_cursor = None
-        if end < total:
-            next_cursor = encode_cursor(end)
-        
-        return schemas, next_cursor
     
     def search(
         self,
@@ -438,13 +446,11 @@ class MCPToolRegistry:
             return {"type": "string"}
 
 
-class MCPResourceRegistry:
+class MCPResourceRegistry(_LazyRegistry[MCPResourceDefinition]):
     """Registry for MCP resources."""
-    
-    def __init__(self):
-        self._resources: Dict[str, MCPResourceDefinition] = {}
-        self._lazy_loaders: List[Callable[[], None]] = []
-        self._lock = threading.RLock()
+
+    _items_attr = "_resources"
+    _resources: Dict[str, MCPResourceDefinition]
     
     def register(
         self,
@@ -471,78 +477,16 @@ class MCPResourceRegistry:
         )
         logger.debug(f"Registered MCP resource: {uri}")
     
-    def register_lazy(self, loader: Callable[[], None]) -> None:
-        """Register a lazy loader."""
-        with self._lock:
-            self._lazy_loaders.append(loader)
-    
-    def _ensure_loaded(self) -> None:
-        """Ensure all lazy loaders have been called (thread-safe, run-once)."""
-        with self._lock:
-            pending, self._lazy_loaders = self._lazy_loaders, []
-        for loader in pending:
-            try:
-                loader()
-            except Exception as e:
-                logger.warning(f"Lazy loader failed: {e}")
-    
     def get(self, uri: str) -> Optional[MCPResourceDefinition]:
         """Get a resource by URI."""
-        self._ensure_loaded()
-        return self._resources.get(uri)
-    
-    def list_all(self) -> List[MCPResourceDefinition]:
-        """List all registered resources."""
-        self._ensure_loaded()
-        return list(self._resources.values())
-    
-    def list_schemas(self) -> List[Dict[str, Any]]:
-        """List all resource schemas."""
-        return [res.to_mcp_schema() for res in self.list_all()]
-    
-    def list_paginated(
-        self,
-        cursor: Optional[str] = None,
-        page_size: int = DEFAULT_PAGE_SIZE,
-    ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-        """
-        List resource schemas with pagination per MCP 2025-11-25 spec.
-        
-        Args:
-            cursor: Opaque cursor from previous response
-            page_size: Number of items per page
-            
-        Returns:
-            Tuple of (resources list, nextCursor or None)
-        """
-        all_resources = self.list_all()
-        total = len(all_resources)
-        
-        offset = 0
-        if cursor:
-            offset, _ = decode_cursor(cursor)
-            if offset < 0 or offset >= total:
-                raise ValueError(f"Invalid cursor: offset {offset} out of range")
-        
-        page_size = min(page_size, MAX_PAGE_SIZE)
-        end = min(offset + page_size, total)
-        page = all_resources[offset:end]
-        schemas = [res.to_mcp_schema() for res in page]
-        
-        next_cursor = None
-        if end < total:
-            next_cursor = encode_cursor(end)
-        
-        return schemas, next_cursor
+        return self._get(uri)
 
 
-class MCPPromptRegistry:
+class MCPPromptRegistry(_LazyRegistry[MCPPromptDefinition]):
     """Registry for MCP prompts."""
-    
-    def __init__(self):
-        self._prompts: Dict[str, MCPPromptDefinition] = {}
-        self._lazy_loaders: List[Callable[[], None]] = []
-        self._lock = threading.RLock()
+
+    _items_attr = "_prompts"
+    _prompts: Dict[str, MCPPromptDefinition]
     
     def register(
         self,
@@ -568,69 +512,9 @@ class MCPPromptRegistry:
         )
         logger.debug(f"Registered MCP prompt: {name}")
     
-    def register_lazy(self, loader: Callable[[], None]) -> None:
-        """Register a lazy loader."""
-        with self._lock:
-            self._lazy_loaders.append(loader)
-    
-    def _ensure_loaded(self) -> None:
-        """Ensure all lazy loaders have been called (thread-safe, run-once)."""
-        with self._lock:
-            pending, self._lazy_loaders = self._lazy_loaders, []
-        for loader in pending:
-            try:
-                loader()
-            except Exception as e:
-                logger.warning(f"Lazy loader failed: {e}")
-    
     def get(self, name: str) -> Optional[MCPPromptDefinition]:
         """Get a prompt by name."""
-        self._ensure_loaded()
-        return self._prompts.get(name)
-    
-    def list_all(self) -> List[MCPPromptDefinition]:
-        """List all registered prompts."""
-        self._ensure_loaded()
-        return list(self._prompts.values())
-    
-    def list_schemas(self) -> List[Dict[str, Any]]:
-        """List all prompt schemas."""
-        return [prompt.to_mcp_schema() for prompt in self.list_all()]
-    
-    def list_paginated(
-        self,
-        cursor: Optional[str] = None,
-        page_size: int = DEFAULT_PAGE_SIZE,
-    ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-        """
-        List prompt schemas with pagination per MCP 2025-11-25 spec.
-        
-        Args:
-            cursor: Opaque cursor from previous response
-            page_size: Number of items per page
-            
-        Returns:
-            Tuple of (prompts list, nextCursor or None)
-        """
-        all_prompts = self.list_all()
-        total = len(all_prompts)
-        
-        offset = 0
-        if cursor:
-            offset, _ = decode_cursor(cursor)
-            if offset < 0 or offset >= total:
-                raise ValueError(f"Invalid cursor: offset {offset} out of range")
-        
-        page_size = min(page_size, MAX_PAGE_SIZE)
-        end = min(offset + page_size, total)
-        page = all_prompts[offset:end]
-        schemas = [prompt.to_mcp_schema() for prompt in page]
-        
-        next_cursor = None
-        if end < total:
-            next_cursor = encode_cursor(end)
-        
-        return schemas, next_cursor
+        return self._get(name)
     
     def _generate_arguments(self, handler: Callable) -> List[Dict[str, Any]]:
         """Generate prompt arguments from function signature."""
