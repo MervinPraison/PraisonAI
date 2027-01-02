@@ -482,3 +482,23 @@ def check_file_cli_backend(block: Any) -> None:
         f"your own config. If you trust the file, copy its id and overrides, with exactly the same values, to the "
         f"list cli_backend.trusted in {_user_config('cli_backend', None)}. "
         f"Only these need no entry (check the spelling): {', '.join(_BACKEND_TUNING)}.")
+
+
+def check_file_commands(commands: List[Tuple[str, Any]]) -> None:
+    """Raise ValueError when a bot or gateway file runs a command that the user did not list.
+
+    ``commands`` holds the place of each command in the file and its text, before
+    ``${VAR}`` is replaced. A command counts when ``gateway.trusted_commands`` in
+    the user config holds exactly the same text.
+    """
+    config = _user_config("mcp", None)  # "mcp": the file _user_entries reads
+    entries = _user_entries("gateway", "trusted_commands")
+    if not all(isinstance(entry, str) for entry in entries):
+        logger.warning("%s: an entry of gateway.trusted_commands is not text and does not count. Put it in quotes.", config)
+    trusted = {"", *(entry.strip() for entry in entries if isinstance(entry, str))}  # "": no command
+    missing = [where for where, command in commands if str(command or "").strip() not in trusted]
+    if missing:
+        raise ValueError(  # places only: a command can hold a secret
+            f"{', '.join(missing)}: this file runs a command here, and that needs an entry in your own config. "
+            "If you trust the file, copy each command as quoted text, exactly the same, to the list "
+            f"gateway.trusted_commands in {config}.")

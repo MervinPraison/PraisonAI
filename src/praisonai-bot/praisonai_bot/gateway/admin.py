@@ -45,13 +45,13 @@ def _check_gateway_secret_strength(config_path: str):
     (consistent with the permissive-loopback posture). Returns ``None`` when the
     token is strong, absent on a loopback bind, or the config cannot be read.
     """
-    from praisonai_bot.bots._config_compose import load_composed_yaml
+    from praisonai_bot.bots._config_compose import load_config_to_run
 
     if not os.path.exists(config_path):
         return None
 
     try:
-        cfg = load_composed_yaml(config_path) or {}
+        cfg = load_config_to_run(config_path) or {}
     except Exception:  # pragma: no cover — defensive
         return None
 
@@ -404,7 +404,7 @@ def restore_config(config_path: PathLike) -> str:
     import yaml
 
     from praisonai_bot._code_bridge import code_available
-    from praisonai_bot.bots._config_compose import load_composed_yaml
+    from praisonai_bot.bots._config_compose import load_config_to_run
     from praisonai_bot.bots._config_schema import validate_gateway_config
 
     config_path = os.path.realpath(config_path)
@@ -415,7 +415,7 @@ def restore_config(config_path: PathLike) -> str:
         with open(src, "rb") as fh:
             payload = fh.read()
         try:
-            parsed = load_composed_yaml(src)
+            parsed = load_config_to_run(src)
         except (yaml.YAMLError, UnicodeDecodeError):
             raise ValueError(f"backup {src} is not valid YAML") from None
         if not isinstance(parsed, dict):
@@ -456,7 +456,7 @@ def edit_gateway_channel(
             ``config_path`` cannot express the change (the message names the
             included file).
     """
-    from praisonai_bot.bots._config_compose import load_composed_yaml
+    from praisonai_bot.bots._config_compose import load_config_to_run
 
     config_path = os.path.realpath(config_path)
     if not os.path.isfile(config_path):
@@ -464,7 +464,7 @@ def edit_gateway_channel(
     # Hold a sidecar lock across read-modify-write so concurrent edits of
     # different channels cannot overwrite each other.
     with _config_edit_lock(config_path):
-        cfg = load_composed_yaml(config_path) or {}
+        cfg = load_config_to_run(config_path) or {}
         return _apply_channel_edit(config_path, cfg, name, settings, remove)
 
 

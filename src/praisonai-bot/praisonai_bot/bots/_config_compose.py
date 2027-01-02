@@ -111,6 +111,21 @@ def _filled_in(raw: Dict[str, Any]) -> str:
     return ""
 
 
+def _commands(raw: Dict[str, Any]) -> List[Tuple[str, Any]]:
+    """The commands that *raw* runs, each with its place in the file. Two places can read the same."""
+    gateway = raw.get("gateway")
+    hooks = gateway.get("hooks_outbound") if isinstance(gateway, dict) else None
+    found = [(f"schedules.{name}.pre_run", job.get("pre_run"))
+             for name, job in _entries(raw.get("schedules")) if isinstance(job, dict)]
+    found += [(f"gateway.hooks_outbound.{index}.command", hook.get("command"))
+              for index, hook in _entries(hooks) if isinstance(hook, dict)]
+    for where, node in _walk(raw):  # a secret can be the output of a command: {source: exec, id: <command>}
+        source = str(node.get("source")) if isinstance(node, dict) else ""
+        if source == "exec" or "${" in source:
+            found.append((where, node.get("id")))
+    return found
+
+
 def _check_model_addresses(raw: Dict[str, Any]) -> None:
     """Raise ValueError when *raw* names a model server that the user did not list."""
     from praisonaiagents.config.trust import check_file_model_addresses
@@ -142,13 +157,14 @@ def load_config_to_run(path: str) -> Any:
     Raises:
         ValueError: The file asks for something that the user did not list.
     """
-    from praisonaiagents.config.trust import is_user_source
+    from praisonaiagents.config.trust import check_file_commands, is_user_source
 
     raw = load_composed_yaml(path)
     if not isinstance(raw, dict) or is_user_source(os.path.realpath(path)):
         return raw
     try:
         _check_model_addresses(raw)
+        check_file_commands(_commands(raw))
     except ValueError as exc:
         raise ValueError(f"{path}: {exc}") from None
     return raw
