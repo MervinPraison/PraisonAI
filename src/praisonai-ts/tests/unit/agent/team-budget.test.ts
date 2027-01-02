@@ -224,6 +224,20 @@ describe('what counts', () => {
     expect(calls()).toEqual({ 'anthropic/claude-sonnet-5-6': 2, 'anthropic/claude-haiku-5-5': 2 });
   });
 
+  test('a routed answer that misses its schema is still counted when the model that takes over fails without a price', async () => {
+    const server = await serve([{ text: 'no json' }, { status: 401, error: { message: 'bad key' } }]);
+    const router = new RouterAgent({
+      name: 'R', instructions: 'x', models: ['anthropic/claude-haiku-5-5', 'anthropic/claude-sonnet-5-6'], routingStrategy: 'manual',
+      primaryModel: 'anthropic/claude-sonnet-5-6', fallbackModel: 'anthropic/claude-haiku-5-5', apiKey: 'k', baseURL: server.url, verbose: false,
+    });
+    const output = { type: 'object', properties: { n: { type: 'number' } }, required: ['n'] } as const;
+    await expect(router.agent!.start('Count', { output })).rejects.toThrow('bad key');
+    expect(server.requests).toHaveLength(2);
+    expect(router.getUsageReport().totalCalls).toBe(1);
+    expect(router.agent!.costSummary).toMatchObject({ tokensIn: 1000, tokensOut: 750, llmCalls: 1 });
+    expect(Object.keys(router.agent!.usageDetails.models)).toEqual(['anthropic/claude-sonnet-5-6']);
+  });
+
   test('reflection, and the guardrail of an agent', async () => {
     const server = await serve();
     for (const extra of [{ reflection: true }, { guardrails: 'It is polite' }]) {

@@ -195,6 +195,9 @@ export class RoutedModel {
         }
         throw error;
       }
+    }).catch((error) => {
+      // The model that took over failed without saying a cost: the error still carries what was paid before it.
+      throw error?.usage ? error : withUsage(error, alsoPaid[0]);
     });
   }
 
