@@ -37,7 +37,7 @@ from praisonaiagents.bots import (
 )
 
 from ._session import BotSessionManager
-from ._unknown_user import is_sender_allowed
+from ._email_inbound import EmailInboundMixin
 from ._email_utils import decode_header_value, is_auto_reply, is_blocked_sender
 from ._sender_check import sender_problem
 from ._outbound_resilience import OutboundResilienceMixin
@@ -47,7 +47,9 @@ logger = logging.getLogger(__name__)
 _MIN_UIDS_BEFORE_PRUNE = 128
 
 
-class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
+class EmailBot(
+    OutboundResilienceMixin, EmailInboundMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin
+):
     """Email bot runtime for PraisonAI agents.
     
     Connects an agent to email via IMAP/SMTP, handling incoming emails
@@ -77,6 +79,7 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
     """
     
     _outbound_platform = "email"
+    _inbound_logger = logger
     _checks_narration_on_send = False
     
     def __init__(
@@ -417,82 +420,12 @@ class EmailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, Mess
                 return payload.decode(charset, errors="replace")
         return ""
     
-    async def _handle_message(self, message: BotMessage) -> None:
-        """Handle an incoming email message."""
-        # Fire message hooks (inbound gate: may drop or redact)
-        if (await self.afire_message_received(message)).get("drop"):
-            logger.debug("Message dropped by MESSAGE_RECEIVED hook")
-            return
-
-        # The same sender allow-list as every other channel: allowed_users, an
-        # existing pairing, or unknown_user_policy="allow". Email has no
-        # pairing prompt, so an unknown sender is dropped (and logged).
-        sender = message.sender.user_id if message.sender else ""
-        if not is_sender_allowed(self, sender, sender):
-            logger.warning("Dropped email from %s: sender not allowed", sender)
-            return
-        
-        # Check command prefix in subject
-        subject = message.metadata.get("subject", "")
-        if subject.startswith(self.config.command_prefix):
-            parts = subject[len(self.config.command_prefix):].split(maxsplit=1)
-            command = parts[0].lower() if parts else ""
-            if command and command in self._command_handlers:
-                try:
-                    if denial := self.command_denial(sender, command):
-                        await self.send_message(
-                            channel_id=sender,
-                            content={"subject": f"Re: {subject}", "body": denial},
-                            reply_to=message.message_id,
-                            thread_id=message.thread_id,
-                        )
-                        return
-                    await self._command_handlers[command](message)
-                except Exception as e:
-                    logger.error(f"Command handler error: {e}")
-                return
-        
-        # Call registered message handlers
-        for handler in self._message_handlers:
-            try:
-                result = handler(message)
-                if asyncio.iscoroutine(result):
-                    await result
-            except Exception as e:
-                logger.error(f"Message handler error: {e}")
-        
-        # Process with agent if available
-        if self._agent:
-            try:
-                # Extract just the body for the agent
-                body = message.content
-                if body.startswith("Subject:"):
-                    body = body.split("\n\n", 1)[-1]
-                
-                response = await self._session.chat(
-                    self._agent,
-                    message.sender.user_id,
-                    body,
-                    chat_id=message.sender.user_id,
-                    chat_type="dm",
-                    user_name=message.sender.display_name or "",
-                    message_id=message.message_id,
-                    account=getattr(self.config, "account", "default"),
-                )
-                
-                if response and not self._is_narrated_silence(response):
-                    # Reply to the email
-                    await self.send_message(
-                        channel_id=message.sender.user_id,
-                        content={
-                            "subject": f"Re: {subject}" if subject else "Re: Your message",
-                            "body": response,
-                        },
-                        reply_to=message.message_id,
-                        thread_id=message.thread_id,
-                    )
-            except Exception as e:
-                logger.error(f"Agent processing error: {e}")
+    def _inbound_body(self, message: BotMessage) -> str:
+        """The IMAP reader puts the subject into the body; the agent gets the body alone."""
+        body = message.content
+        if body.startswith("Subject:"):
+            body = body.split("\n\n", 1)[-1]
+        return body
     
     async def send_message(
         self,

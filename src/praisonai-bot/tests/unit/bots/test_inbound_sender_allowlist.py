@@ -84,7 +84,8 @@ def test_every_chat_adapter_checks_senders():
     unchecked = []
     runners = []
     for path in sorted(BOTS_DIR.glob("*.py")):
-        if path.name.startswith("_"):
+        # _email_inbound.py runs the agent for both email channels.
+        if path.name.startswith("_") and path.name != "_email_inbound.py":
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))
         names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | {
@@ -99,5 +100,14 @@ def test_every_chat_adapter_checks_senders():
         runners.append(path.name)
         if path.name not in EXEMPT and not names & ALLOW_LIST_NAMES:
             unchecked.append(path.name)
-    assert {"telegram.py", "slack.py", "discord.py", "email.py", "agentmail.py"} <= set(runners)
+    assert {"telegram.py", "slack.py", "discord.py", "_email_inbound.py"} <= set(runners)
     assert not unchecked, f"apply the sender allow-list (is_sender_allowed) in: {unchecked}"
+
+
+def test_both_email_channels_use_the_checked_handler():
+    from praisonai_bot.bots._email_inbound import EmailInboundMixin
+    from praisonai_bot.bots.agentmail import AgentMailBot
+    from praisonai_bot.bots.email import EmailBot
+
+    for cls in (EmailBot, AgentMailBot):
+        assert cls._handle_message is EmailInboundMixin._handle_message

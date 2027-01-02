@@ -30,9 +30,9 @@ from praisonaiagents.bots import (
     HealthResult,
 )
 
+from ._email_inbound import EmailInboundMixin
 from ._email_utils import is_auto_reply, is_blocked_sender, extract_email_address
 from ._outbound_resilience import OutboundResilienceMixin
-from ._unknown_user import is_sender_allowed
 from ._webhook_lifecycle import (
     cancel_tasks,
     make_app_runner,
@@ -42,7 +42,9 @@ from ._webhook_lifecycle import (
 logger = logging.getLogger(__name__)
 
 
-class AgentMailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin):
+class AgentMailBot(
+    OutboundResilienceMixin, EmailInboundMixin, ChatAdapterMixin, ChatCommandMixin, MessageHookMixin
+):
     """Agent-native email bot using AgentMail API.
     
     Zero-config email for agents — no IMAP/SMTP setup required.
@@ -68,6 +70,7 @@ class AgentMailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, 
     """
     
     _outbound_platform = "agentmail"
+    _inbound_logger = logger
     _checks_narration_on_send = False
     
     def __init__(
@@ -597,77 +600,9 @@ class AgentMailBot(OutboundResilienceMixin, ChatAdapterMixin, ChatCommandMixin, 
         except Exception as e:
             logger.error(f"AgentMail API error: {e}")
     
-    async def _handle_message(self, message: BotMessage) -> None:
-        """Handle an incoming email message."""
-        # Fire message hooks (inbound gate: may drop or redact)
-        if (await self.afire_message_received(message)).get("drop"):
-            logger.debug("Message dropped by MESSAGE_RECEIVED hook")
-            return
-
-        # The same sender allow-list as every other channel: allowed_users, an
-        # existing pairing, or unknown_user_policy="allow". Email has no
-        # pairing prompt, so an unknown sender is dropped (and logged).
-        sender = message.sender.user_id if message.sender else ""
-        if not is_sender_allowed(self, sender, sender):
-            logger.warning("Dropped email from %s: sender not allowed", sender)
-            return
-        
-        # Check command prefix in subject
-        subject = message.metadata.get("subject") or ""
-        if subject.startswith(self.config.command_prefix):
-            command = "".join(subject[len(self.config.command_prefix):].split()[:1]).lower()
-            if command in self._command_handlers:
-                try:
-                    if denial := self.command_denial(sender, command):
-                        await self.send_message(
-                            channel_id=sender,
-                            content={"subject": f"Re: {subject}", "body": denial},
-                            reply_to=message.metadata.get("message_id"),
-                            thread_id=message.thread_id,
-                        )
-                        return
-                    await self._command_handlers[command](message)
-                except Exception as e:
-                    logger.error(f"Command handler error: {e}")
-                return
-        
-        # Call registered message handlers
-        for handler in self._message_handlers:
-            try:
-                result = handler(message)
-                if asyncio.iscoroutine(result):
-                    await result
-            except Exception as e:
-                logger.error(f"Message handler error: {e}")
-        
-        # Process with agent if available
-        if self._agent:
-            sender_id = message.sender.user_id if message.sender else "unknown"
-            body = message.content
-            
-            try:
-                response = await self._session.chat(
-                    self._agent,
-                    sender_id,
-                    body,
-                    chat_id=sender_id,
-                    chat_type="dm",
-                    user_name=message.sender.display_name if message.sender else "",
-                    message_id=message.message_id,
-                    account=getattr(self.config, "account", "default"),
-                )
-                
-                if response and not self._is_narrated_silence(response):
-                    # Reply to sender
-                    reply_subject = f"Re: {subject}" if subject else "Re: Your message"
-                    await self.send_message(
-                        channel_id=sender_id,
-                        content={"subject": reply_subject, "body": response},
-                        reply_to=message.metadata.get("message_id"),
-                        thread_id=message.thread_id,
-                    )
-            except Exception as e:
-                logger.error(f"Agent processing error: {e}")
+    def _inbound_reply_to(self, message: BotMessage) -> Optional[str]:
+        """AgentMail answers the id of the received mail, kept in the metadata."""
+        return message.metadata.get("message_id")
     
     async def send_message(
         self,

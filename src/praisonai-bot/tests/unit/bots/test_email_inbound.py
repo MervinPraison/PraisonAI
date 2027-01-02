@@ -9,7 +9,6 @@ import logging
 from types import SimpleNamespace
 
 import pytest
-
 from praisonaiagents.bots import BotChannel, BotConfig, BotMessage, BotUser, MessageType
 
 BOSS, ADMIN, STRANGER = "boss@corp.example", "admin@corp.example", "stranger@foreign.example"
@@ -99,9 +98,7 @@ def _run(bot, message):
 @pytest.mark.parametrize("subject, reply_subject", [
     ("hi", "Re: hi"), ("", "Re: Your message"), (None, "Re: Your message"),
 ])
-def test_allowed_sender_is_answered(factory, subject, reply_subject, request):
-    if factory is _email_bot and subject is None:
-        request.applymarker(pytest.mark.xfail(strict=True, reason="only AgentMail takes a null subject"))
+def test_allowed_sender_is_answered(factory, subject, reply_subject):
     bot = factory()
     _run(bot, _mail(subject=subject))
     assert bot._session.calls == [("AGENT", BOSS, "body", {
@@ -112,9 +109,7 @@ def test_allowed_sender_is_answered(factory, subject, reply_subject, request):
 
 
 @BOTS
-def test_sender_without_a_display_name(factory, request):
-    if factory is _agentmail_bot:
-        request.applymarker(pytest.mark.xfail(strict=True, reason="AgentMail passes the null name on"))
+def test_sender_without_a_display_name(factory):
     bot = factory()
     _run(bot, _mail(display_name=None))
     assert bot._session.calls[0][3]["user_name"] == ""
