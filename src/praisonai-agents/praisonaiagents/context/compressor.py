@@ -7,6 +7,7 @@ Implements the architecture described in issue #1806.
 
 from typing import Dict, List, Any, Optional, Callable
 from dataclasses import dataclass
+import inspect
 import json
 import uuid
 from datetime import datetime
@@ -366,8 +367,10 @@ Provide a concise summary under {max_tokens} tokens that preserves the essential
                 )
                 return response.get("content")
             
-            elif hasattr(self.llm, 'chat'):
-                # Sync chat method - use it directly (not await)
+            elif callable(getattr(self.llm, 'chat', None)):
+                # Sync chat method - use it directly (not await). OpenAI
+                # clients expose ``chat`` as a resource, not a method, and are
+                # handled below.
                 response = self.llm.chat(
                     messages=[{"role": "user", "content": summary_prompt}],
                     max_tokens=max_tokens,
@@ -388,8 +391,10 @@ Provide a concise summary under {max_tokens} tokens that preserves the essential
                 if hasattr(self.llm.chat.completions, 'acreate'):
                     response = await self.llm.chat.completions.acreate(**_req_params)
                 else:
-                    # Fallback to sync create (blocking in async context)
+                    # Sync create blocks; AsyncOpenAI's create returns a coroutine
                     response = self.llm.chat.completions.create(**_req_params)
+                    if inspect.isawaitable(response):
+                        response = await response
                 return response.choices[0].message.content
                 
         except Exception as e:
