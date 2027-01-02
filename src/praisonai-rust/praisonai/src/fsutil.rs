@@ -38,14 +38,39 @@ pub(crate) fn read_text_file(path: &Path, max_bytes: u64) -> io::Result<String> 
 }
 
 /// Parse YAML without quoting source lines in error messages (lines may hold
-/// secrets such as API keys).
+/// secrets such as API keys), using YAML 1.2 strict booleans and preserving
+/// leading-zero scalars such as `"007"` as strings.
 pub(crate) fn parse_yaml<T: serde::de::DeserializeOwned>(
     input: &str,
+) -> std::result::Result<T, serde_saphyr::Error> {
+    parse_yaml_with(input, serde_saphyr::DuplicateKeyPolicy::Error)
+}
+
+/// Same as [`parse_yaml`], using last-wins duplicate mapping keys to match
+/// Python's `yaml.safe_load` when reading shared config files.
+pub(crate) fn parse_yaml_last_wins<T: serde::de::DeserializeOwned>(
+    input: &str,
+) -> std::result::Result<T, serde_saphyr::Error> {
+    parse_yaml_with(input, serde_saphyr::DuplicateKeyPolicy::LastWins)
+}
+
+fn parse_yaml_with<T: serde::de::DeserializeOwned>(
+    input: &str,
+    duplicate_keys: serde_saphyr::DuplicateKeyPolicy,
 ) -> std::result::Result<T, serde_saphyr::Error> {
     let mut options = serde_saphyr::Options::default();
     options.with_snippet = false;
     options.strict_booleans = true;
+    options.leading_zero_numbers_as_strings = true;
+    options.duplicate_keys = duplicate_keys;
     serde_saphyr::from_str_with_options(input, options)
+}
+
+/// Format a YAML parse error for end users without Rust API hints.
+pub(crate) fn yaml_error_message(error: &serde_saphyr::Error) -> String {
+    error
+        .render_with_formatter(&serde_saphyr::UserMessageFormatter)
+        .to_string()
 }
 
 /// A directory under the system temp dir that is removed when dropped.
@@ -132,5 +157,18 @@ mod tests {
             vals,
             serde_json::json!(["y", "n", "yes", "no", "on", "off", true, false])
         );
+
+        // Leading-zero scalars stay strings (matches YAML 1.2 / serde_yaml).
+        let padded: serde_json::Value = parse_yaml("[007, 0755]").unwrap();
+        assert_eq!(padded, serde_json::json!(["007", "0755"]));
+
+        // User-facing formatter omits Rust API recommendations.
+        let multi_err = parse_yaml::<serde_json::Value>("---\na: 1\n---\nb: 2\n").unwrap_err();
+        let msg = yaml_error_message(&multi_err);
+        assert!(!msg.contains("from_str_multiple"), "{msg}");
+
+        // Shared config files match Python yaml.safe_load last-wins duplicate keys.
+        let cfg: serde_json::Value = parse_yaml_last_wins("a: 1\na: 2\n").unwrap();
+        assert_eq!(cfg, serde_json::json!({"a": 2}));
     }
 }
