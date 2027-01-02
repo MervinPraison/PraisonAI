@@ -47,6 +47,7 @@ import logging
 from praisonaiagents._logging import get_logger
 import subprocess
 from pathlib import Path
+from ..utils.atomic_io import atomic_write_text
 from ..utils.safe_path import safe_child
 from typing import Any, Dict, List, Optional, Literal, Callable, Union
 from dataclasses import dataclass, field
@@ -1130,7 +1131,7 @@ class RulesManager:
         full_content = "---\n" + yaml.safe_dump(
             metadata, sort_keys=False, allow_unicode=False
         ) + "---\n" + content
-        file_path.write_text(full_content, encoding="utf-8")
+        atomic_write_text(file_path, full_content, keep_mode=True)
         
         # Create and register rule
         rule = Rule(

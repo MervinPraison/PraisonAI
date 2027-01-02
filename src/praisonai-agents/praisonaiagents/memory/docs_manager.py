@@ -35,6 +35,7 @@ import os
 import logging
 from praisonaiagents._logging import get_logger
 from pathlib import Path
+from ..utils.atomic_io import atomic_write_text
 from ..utils.safe_path import safe_child
 from typing import Any, Dict, List, Optional, Literal
 from dataclasses import dataclass, field
@@ -388,7 +389,7 @@ class DocsManager:
         
         # Write file
         full_content = "\n".join(frontmatter_lines) + content
-        file_path.write_text(full_content, encoding="utf-8")
+        atomic_write_text(file_path, full_content, keep_mode=True)
         
         # Create and register doc
         doc = Doc(

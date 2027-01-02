@@ -35,6 +35,7 @@ import json
 import logging
 from praisonaiagents._logging import get_logger
 from pathlib import Path
+from ..utils.atomic_io import atomic_write_text
 from ..utils.safe_path import safe_child
 from typing import Any, Dict, List, Optional
 from dataclasses import dataclass, field
@@ -295,10 +296,7 @@ class MCPConfigManager:
         )
         
         # Write file
-        file_path.write_text(
-            json.dumps(config.to_dict(), indent=2),
-            encoding="utf-8"
-        )
+        atomic_write_text(file_path, json.dumps(config.to_dict(), indent=2), keep_mode=True)
         
         self._configs[f"{scope}:{name}"] = config
         self._log(f"Created MCP config '{name}' at {file_path}")
@@ -354,10 +352,8 @@ class MCPConfigManager:
     def _save_config(self, config: MCPConfig):
         """Save a config back to its file."""
         if config.file_path:
-            Path(config.file_path).write_text(
-                json.dumps(config.to_dict(), indent=2),
-                encoding="utf-8"
-            )
+            text = json.dumps(config.to_dict(), indent=2)
+            atomic_write_text(config.file_path, text, keep_mode=True)
     
     def list_configs(self) -> List[Dict[str, Any]]:
         """
