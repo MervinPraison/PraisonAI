@@ -7,9 +7,9 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::LazyLock;
 
 use chrono::{DateTime, NaiveDate};
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{Map, Number, Value};
 
@@ -626,7 +626,7 @@ fn has_format(format: &str, value: &Value) -> Option<bool> {
 
 /// ISO 8601, such as `P3DT12H` or `P2W`.
 fn is_duration(text: &str) -> bool {
-    static FORM: Lazy<Option<Regex>> = Lazy::new(|| {
+    static FORM: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(
             r"^P([0-9]+W|([0-9]+Y)?([0-9]+M)?([0-9]+D)?(T([0-9]+H)?([0-9]+M)?([0-9]+(\.[0-9]+)?S)?)?)$",
         )

@@ -899,7 +899,6 @@ dependencies = [
  "chrono",
  "dirs",
  "futures",
- "once_cell",
  "praisonai-derive",
  "regex",
  "reqwest",

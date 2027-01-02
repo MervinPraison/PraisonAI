@@ -67,9 +67,6 @@ dirs = "6"
 # Regex for policy matching
 regex = "1"
 
-# Lazy static initialization (retained for public `once_cell::sync::Lazy` statics)
-once_cell = "1"
-
 # TOML parsing for config
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 

@@ -2,6 +2,10 @@
 
 For the crates `praisonai`, `praisonai-derive` and `praisonai-cli`.
 
+## Unreleased
+
+- **Breaking:** `PRAISON_COLORS` and the preset statics in `praisonai::presets` (plus `PARITY_AUTONOMY_PRESETS`) now use `std::sync::LazyLock` instead of `once_cell::sync::Lazy`, removing `once_cell` from direct dependencies. Regular deref access is unchanged.
+
 ## 0.6.0
 
 - Formatting options such as the width in `{:>12}` work for the enums that print the name they have in JSON, such as `Role` and `HookEvent`. Before, they were ignored.

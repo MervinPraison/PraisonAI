@@ -28,7 +28,6 @@
 //! ```
 
 use async_trait::async_trait;
-use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -510,7 +509,7 @@ impl Guardrail for PatternGuardrail {
 /// A second verdict in what follows a leading "PASS", in any case: "/Fail",
 /// " or fail", or a "Fail" that has the rest of its line, or a colon, after it.
 /// The word inside a sentence, as in "it does not fail", is an explanation.
-static SECOND_VERDICT: Lazy<regex::Regex> = Lazy::new(|| {
+static SECOND_VERDICT: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
         r"(?im)\A(?:[\s(]*(?:[/|\\]|or\b)|-)\W*fail(?:s|ed|ure)?\b|^\W*fail\W*(?::|$)",
     )

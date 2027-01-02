@@ -2,7 +2,7 @@
 //! URL rules, bounded body reads and transport error mapping.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use reqwest::header::LOCATION;
@@ -22,8 +22,8 @@ pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 /// The runtime (`None`: outside of one), and the settings of the client.
 type ClientKey = (Option<tokio::runtime::Id>, (Duration, bool));
 
-static CLIENTS: once_cell::sync::Lazy<Mutex<HashMap<ClientKey, reqwest::Client>>> =
-    once_cell::sync::Lazy::new(Mutex::default);
+static CLIENTS: LazyLock<Mutex<HashMap<ClientKey, reqwest::Client>>> =
+    LazyLock::new(Mutex::default);
 
 /// Drops the clients of a runtime when that ends. Tokio has no call that tells,
 /// but it drops the tasks of a runtime then, so one of them holds this.
