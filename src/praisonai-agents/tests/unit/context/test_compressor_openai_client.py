@@ -97,3 +97,46 @@ def test_sync_client_request_runs_off_the_event_loop_thread(tmp_path, monkeypatc
 
     assert len(completions.threads) == 1
     assert completions.threads[0] != loop_thread
+
+
+def _async_client(name):
+    """A stub, or a real SDK client aimed at a closed local port."""
+    if name == "stub":
+        return _Client(_AsyncCompletions([]))
+    openai = pytest.importorskip("openai")
+    if name == "AsyncOpenAI":
+        return openai.AsyncOpenAI(
+            api_key="dummy", base_url="http://127.0.0.1:9/v1", max_retries=0
+        )
+    return openai.AsyncAzureOpenAI(
+        api_key="dummy",
+        api_version="2024-02-01",
+        azure_endpoint="http://127.0.0.1:9",
+        max_retries=0,
+    )
+
+
+@pytest.mark.parametrize("name", ["stub", "AsyncOpenAI", "AsyncAzureOpenAI"])
+def test_sync_optimize_does_not_use_an_async_client(name, tmp_path, monkeypatch):
+    """A request on optimize()'s temporary loop would break the caller's client."""
+    monkeypatch.setenv("PRAISONAI_HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    from praisonaiagents.context import optimizer as optimizer_module
+
+    warnings = []
+    monkeypatch.setattr(
+        optimizer_module.logger, "warning", lambda msg, *args: warnings.append(msg % args)
+    )
+    client = _async_client(name)
+    optimizer = optimizer_module.LLMContextCompressorOptimizer(
+        llm_client=client,
+        protect_last_n_tokens=300,
+        use_accurate_tokenizer=False,
+    )
+
+    messages, _ = optimizer.optimize(_conversation(), target_tokens=500)
+
+    assert any(m["content"].startswith("[Context Summary]") for m in messages)
+    assert len(warnings) == 1 and "await compressor.compress()" in warnings[0]
+    if name == "stub":
+        assert client.chat.completions.calls == []
