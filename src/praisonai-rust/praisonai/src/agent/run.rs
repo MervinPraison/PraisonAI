@@ -447,7 +447,9 @@ impl Engine {
 
         while output.lock().iterations < self.config.max_iterations {
             // Read each time: a tool may have added another one.
-            let definitions = self.tools.read().await.definitions_shared();
+            let definitions = self
+                .controls
+                .filter_definitions(self.tools.read().await.definitions_shared());
             let native = schema.filter(|schema| {
                 let tools = (!definitions.is_empty()).then_some(&definitions[..]);
                 let request = LlmRequest::new(&messages, tools).with_output(schema);
@@ -682,6 +684,15 @@ impl Engine {
                  Call again with fewer or shorter calls",
             ));
         }
+        if !self.controls.is_tool_allowed(call.name()) {
+            self.controls.redact_refused(arguments);
+            let mut name = Value::from(call.name());
+            self.controls.redact_refused(&mut name);
+            return Err(Error::tool(format!(
+                "tool '{}' is not allowed by the configured skills",
+                name.as_str().unwrap_or_default()
+            )));
+        }
         // The lock is released before the tool runs, so tools may use the agent.
         let (tool, version) = {
             let tools = self.tools.read().await;
@@ -692,7 +703,11 @@ impl Engine {
                     self.controls.redact_refused(arguments);
                     let mut name = Value::from(call.name());
                     self.controls.redact_refused(&mut name);
-                    return Err(unknown_tool(name.as_str().unwrap_or_default(), &tools));
+                    return Err(unknown_tool(
+                        name.as_str().unwrap_or_default(),
+                        &tools,
+                        &self.controls,
+                    ));
                 }
             }
         };
@@ -853,8 +868,12 @@ fn with_unique_ids(mut calls: Vec<ToolCall>) -> Vec<ToolCall> {
     calls
 }
 
-fn unknown_tool(name: &str, tools: &ToolRegistry) -> Error {
-    let mut available = tools.list();
+fn unknown_tool(name: &str, tools: &ToolRegistry, controls: &Controls) -> Error {
+    let mut available: Vec<&str> = tools
+        .list()
+        .into_iter()
+        .filter(|tool| controls.is_tool_allowed(tool))
+        .collect();
     available.sort_unstable();
     Error::tool(format!(
         "there is no tool named '{name}'. Available tools: {}",
