@@ -922,9 +922,9 @@ class OutboundDLQ(_DeadLetterStore[OutboundDLQEntry]):
             _ActiveRedelivery(
                 dlq=self,
                 entry_id=entry.id,
-                platform=entry.platform,
-                channel_id=entry.channel_id,
-                thread_id=entry.thread_id,
+                platform=str(entry.platform or ""),
+                channel_id=str(entry.channel_id or ""),
+                thread_id=str(entry.thread_id or ""),
                 sig=initial_sig,
             )
         )

@@ -538,3 +538,61 @@ async def test_unified_delivery_last_chunk_failure_does_not_park_empty_and_nonst
         )
     assert getattr(exc_broken.value, "_partial_delivery", False) is True
 
+
+@pytest.mark.asyncio
+async def test_unified_delivery_redeliver_preserves_failed_chunk_and_null_thread_id(tmp_path):
+    """During OutboundDLQ.redeliver(), a mid-sequence failure in UnifiedDelivery must
+    preserve the failed chunk alongside trailing chunks in the single claimed row,
+    including legacy SQLite rows whose thread_id is NULL."""
+    import sqlite3
+    from types import SimpleNamespace
+    from praisonai_bot.bots._delivery import UnifiedDelivery
+    from praisonai_bot.bots._dlq import OutboundDLQ
+
+    db_path = tmp_path / "unified_redeliver.sqlite"
+    dlq = OutboundDLQ(path=db_path)
+    await dlq.enqueue_outbound(
+        platform="discord",
+        channel_id="chan-5",
+        reply_text="aaaaaaaa\n\nbbbbbbbb\n\ncccccccc",
+        error="initial failure",
+    )
+    # Simulate legacy row with SQL NULL thread_id
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE outbound_entries SET thread_id = NULL")
+        conn.commit()
+
+    attempts = []
+
+    class _RedeliverBot:
+        platform = "discord"
+        _outbound_dlq = dlq
+
+        async def send_message(self, channel_id, content, **kwargs):
+            attempts.append(content)
+            if len(attempts) == 2:
+                raise ConnectionRefusedError("chunk 1 failed during redelivery")
+            return SimpleNamespace(message_id=f"m-{len(attempts)}")
+
+    delivery = UnifiedDelivery(_RedeliverBot())
+    delivery._capabilities = SimpleNamespace(
+        max_message_length=10,
+        length_unit="chars",
+        supports_edit=False,
+        supports_typing=False,
+        needs_rate_limit=False,
+        edit_interval_ms=0,
+    )
+
+    async def _send(entry):
+        await delivery.send_message(
+            entry.channel_id, entry.reply_text, stream=False, typing=False
+        )
+
+    delivered = await dlq.redeliver(_send)
+    assert delivered == 0
+    rows = dlq.list()
+    assert len(rows) == 1
+    assert rows[0].reply_text == "bbbbbbbb\ncccccccc"
+
+

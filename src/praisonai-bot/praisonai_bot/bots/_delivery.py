@@ -181,7 +181,7 @@ class UnifiedDelivery:
                 if idx > 0:
                     await self._park_unsent_chunks(
                         channel_id,
-                        chunks[idx + 1 :],
+                        chunks[idx:],
                         exc,
                         thread_id=kwargs.get("thread_id", ""),
                     )
@@ -296,7 +296,7 @@ class UnifiedDelivery:
                 except Exception as exc:
                     await self._park_unsent_chunks(
                         channel_id,
-                        chunks[idx + 1 :],
+                        chunks[idx:],
                         exc,
                         thread_id=kwargs.get("thread_id", ""),
                     )
@@ -322,12 +322,22 @@ class UnifiedDelivery:
     async def _park_unsent_chunks(
         self,
         channel_id: str,
-        remaining_chunks: List[str],
+        unsent_from_failed: List[str],
         exc: BaseException,
         thread_id: str = "",
     ) -> None:
-        """Best-effort park trailing chunks that never ran after a mid-sequence failure."""
-        if not remaining_chunks:
+        """Best-effort park unsent chunks after a mid-sequence failure.
+
+        ``unsent_from_failed`` starts with the failed chunk ``chunks[idx]``
+        followed by any trailing ``chunks[idx + 1:]``. During normal sends,
+        ``bot.send_message`` already parks ``chunks[idx]`` in its own row, so
+        only trailing chunks ``unsent_from_failed[1:]`` are parked. During an
+        active ``OutboundDLQ.redeliver()``, there is a single claimed row that
+        nested ``enqueue_outbound`` updates in place, so the full
+        ``unsent_from_failed`` (including ``chunks[idx]``) is passed so the
+        failed chunk is preserved alongside trailing chunks.
+        """
+        if not unsent_from_failed:
             return
         dlq = getattr(self.bot, "_outbound_dlq", None)
         if dlq is None:
@@ -347,11 +357,20 @@ class UnifiedDelivery:
                 platform = getattr(caps_platform, "value", "") or (
                     caps_platform if isinstance(caps_platform, str) else ""
                 )
+            active_fn = getattr(dlq, "_active_redelivery_id", None)
+            is_redelivering = (
+                hasattr(type(dlq), "_active_redelivery_id")
+                and callable(active_fn)
+                and active_fn(platform, str(channel_id), str(thread_id or "")) is not None
+            )
+            to_park = unsent_from_failed if is_redelivering else unsent_from_failed[1:]
+            if not to_park:
+                return
             extra = {"thread_id": str(thread_id)} if thread_id else {}
             await enqueue(
                 platform=platform,
                 channel_id=str(channel_id),
-                reply_text="\n".join(remaining_chunks),
+                reply_text="\n".join(to_park),
                 error=f"{type(exc).__name__}: {exc}",
                 **extra,
             )
