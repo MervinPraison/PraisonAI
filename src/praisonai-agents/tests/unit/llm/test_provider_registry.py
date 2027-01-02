@@ -161,8 +161,10 @@ def test_agent_uses_registered_provider_with_generate_surface(monkeypatch):
 
     register_llm_provider("cloudflare", CloudflareLikeProvider, aliases=["cf"])
     agent = Agent(name="cf-agent", instructions="Be brief.", model="cf/workers-ai", output="silent")
-    assert agent.chat("hello") == "cf:workers-ai:hello"
-    assert asyncio.run(agent.achat("async-hi")) == "cf:workers-ai:async-hi"
+    first = agent.chat("hello")
+    assert "Be brief." in first and "hello" in first
+    second = asyncio.run(agent.achat("async-hi"))
+    assert "Be brief." in second and "hello" in second and "async-hi" in second
 
 
 def test_lazy_exports_from_praisonaiagents_llm():
@@ -203,3 +205,91 @@ def test_concurrent_registration_is_thread_safe():
     for t in threads:
         t.join(5)
     assert errors == []
+
+
+def test_registered_openai_client_forwards_tools_and_executes_tool_calls(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    calls = []
+
+    def add(a: int, b: int) -> int:
+        """Add two integers."""
+        return a + b
+
+    class ToolAwareCompletions:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            has_tool_msg = any(m.get("role") == "tool" for m in kwargs["messages"])
+            if not has_tool_msg:
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(
+                                content="",
+                                tool_calls=[
+                                    SimpleNamespace(
+                                        id="call_add_1",
+                                        function=SimpleNamespace(name="add", arguments='{"a": 2, "b": 3}'),
+                                    )
+                                ],
+                            )
+                        )
+                    ]
+                )
+            tool_val = next(m["content"] for m in kwargs["messages"] if m.get("role") == "tool")
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=f"sum={tool_val}", tool_calls=None))]
+            )
+
+    class ClientProvider:
+        def __init__(self, model_id, config=None):
+            self.model_id = model_id
+
+        def get_client(self):
+            return SimpleNamespace(chat=SimpleNamespace(completions=ToolAwareCompletions()))
+
+    register_llm_provider("toolprov", ClientProvider)
+    agent = Agent(
+        name="tool-agent",
+        instructions="Use tools.",
+        model="toolprov/m1",
+        tools=[add],
+        output="silent",
+    )
+
+    assert agent.chat("add 2 and 3") == "sum=5"
+    assert any(t["function"]["name"] == "add" for t in calls[0].get("tools") or [])
+
+    calls.clear()
+    assert asyncio.run(agent.achat("add 2 and 3 async")) == "sum=5"
+    assert any(t["function"]["name"] == "add" for t in calls[0].get("tools") or [])
+
+
+def test_registered_provider_used_in_fallback_and_switch_model(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    invoked = []
+
+    class CustomBackend:
+        def __init__(self, model_id, config=None):
+            self.model_id = model_id
+
+        def get_response(self, prompt="", **kwargs):
+            invoked.append(self.model_id)
+            return f"custom:{self.model_id}:{prompt}"
+
+        async def get_response_async(self, prompt="", **kwargs):
+            invoked.append(self.model_id)
+            return f"custom-async:{self.model_id}:{prompt}"
+
+    register_llm_provider("customreg", CustomBackend)
+    agent = Agent(name="switcher", instructions="Be brief.", model="customreg/primary", output="silent")
+    assert agent.chat("one") == "custom:primary:one"
+
+    # _fallback_llm_for must resolve registered providers instead of falling back to LLM(...)
+    fb = agent._fallback_llm_for("customreg/backup")
+    assert fb.get_response(prompt="two") == "custom:backup:two"
+
+    # switch_model must resolve registered providers too
+    agent.switch_model("customreg/switched")
+    assert agent.chat("three") == "custom:switched:three"
+    assert invoked == ["primary", "backup", "switched"]
+

@@ -9,6 +9,7 @@ Stdlib-only at import time to keep package startup fast.
 
 import asyncio
 import inspect
+import json
 import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence, Type, Union
 
@@ -170,6 +171,165 @@ def _build_chat_messages(
     return messages
 
 
+def _format_generate_input(
+    prompt: Any,
+    system_prompt: Optional[str],
+    chat_history: Optional[List[Dict[str, Any]]],
+) -> Any:
+    if not isinstance(prompt, str) or (not system_prompt and not chat_history):
+        return prompt
+    parts: List[str] = []
+    if system_prompt:
+        parts.append(f"System: {system_prompt}")
+    if chat_history:
+        for msg in chat_history:
+            role = str(msg.get("role", "user")).capitalize()
+            content = msg.get("content") or ""
+            if content:
+                parts.append(f"{role}: {content}")
+    parts.append(f"User: {prompt}")
+    return "\n\n".join(parts)
+
+
+def _prepare_generate_call(
+    fn: Callable[..., Any],
+    prompt: Any,
+    system_prompt: Optional[str],
+    chat_history: Optional[List[Dict[str, Any]]],
+) -> tuple:
+    """Build ``(args, kwargs)`` for ``generate`` / ``generate_async`` preserving
+    ``system_prompt`` and ``chat_history`` without passing unexpected kwargs."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return (_format_generate_input(prompt, system_prompt, chat_history),), {}
+
+    has_messages = "messages" in params
+    has_system = "system_prompt" in params
+    has_history = "chat_history" in params
+    if has_messages and not has_system and not has_history:
+        messages = _build_chat_messages(prompt, system_prompt, chat_history)
+        if "prompt" in params and params["prompt"].default is inspect.Parameter.empty:
+            return (prompt,), {"messages": messages}
+        return (), {"messages": messages}
+    if has_system or has_history:
+        call_kwargs: Dict[str, Any] = {}
+        if has_system:
+            call_kwargs["system_prompt"] = system_prompt
+        if has_history:
+            call_kwargs["chat_history"] = chat_history
+        formatted = (
+            _format_generate_input(
+                prompt,
+                None if has_system else system_prompt,
+                None if has_history else chat_history,
+            )
+            if (system_prompt and not has_system) or (chat_history and not has_history)
+            else prompt
+        )
+        return (formatted,), call_kwargs
+    return (_format_generate_input(prompt, system_prompt, chat_history),), {}
+
+
+_OPENAI_COMPLETION_PASSTHROUGH = (
+    "temperature",
+    "max_tokens",
+    "top_p",
+    "stop",
+    "seed",
+    "tool_choice",
+    "response_format",
+    "frequency_penalty",
+    "presence_penalty",
+    "parallel_tool_calls",
+)
+
+
+def _format_openai_tools(tools: Any) -> Optional[List[Dict[str, Any]]]:
+    if not tools:
+        return None
+    formatted: List[Dict[str, Any]] = []
+    build_tool_definition = None
+    for tool in tools:
+        if isinstance(tool, dict):
+            if tool.get("type") == "function" and isinstance(tool.get("function"), dict):
+                formatted.append(tool)
+            elif "name" in tool:
+                formatted.append({"type": "function", "function": tool})
+        else:
+            if build_tool_definition is None:
+                from ..tools.schema import build_tool_definition as _build
+                build_tool_definition = _build
+            defn = build_tool_definition(tool)
+            if isinstance(defn, dict):
+                formatted.append(defn)
+    return formatted or None
+
+
+def _extract_openai_call_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    call_kwargs: Dict[str, Any] = {}
+    for key in _OPENAI_COMPLETION_PASSTHROUGH:
+        val = kwargs.get(key)
+        if val is not None:
+            call_kwargs[key] = val
+    tools = _format_openai_tools(kwargs.get("tools"))
+    if tools:
+        call_kwargs["tools"] = tools
+    return call_kwargs
+
+
+def _extract_choice_message(response: Any) -> Any:
+    if response is None:
+        return None
+    choices = response.get("choices") if isinstance(response, dict) else getattr(response, "choices", None)
+    if not choices:
+        return None
+    first = choices[0]
+    return first.get("message") if isinstance(first, dict) else getattr(first, "message", None)
+
+
+def _normalize_tool_calls(tool_calls: Any) -> List[Dict[str, Any]]:
+    normalized: List[Dict[str, Any]] = []
+    for idx, tc in enumerate(tool_calls or ()):
+        if isinstance(tc, dict):
+            tc_id = tc.get("id") or f"call_{idx}"
+            fn = tc.get("function") or {}
+            name = fn.get("name", "")
+            arguments = fn.get("arguments", "{}")
+        else:
+            tc_id = getattr(tc, "id", None) or f"call_{idx}"
+            fn = getattr(tc, "function", None)
+            name = getattr(fn, "name", "") if fn is not None else ""
+            arguments = getattr(fn, "arguments", "{}") if fn is not None else "{}"
+        if not isinstance(arguments, str):
+            arguments = json.dumps(arguments)
+        normalized.append({
+            "id": tc_id,
+            "type": "function",
+            "function": {"name": name, "arguments": arguments},
+        })
+    return normalized
+
+
+def _parse_tool_args(raw_args: str) -> Dict[str, Any]:
+    if not raw_args:
+        return {}
+    try:
+        parsed = json.loads(raw_args)
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    except (ValueError, TypeError):
+        return {}
+
+
+def _serialize_tool_output(result: Any) -> str:
+    if isinstance(result, str):
+        return result
+    try:
+        return json.dumps(result)
+    except (TypeError, ValueError):
+        return str(result)
+
+
 class _RegisteredProviderAdapter:
     """Thin adapter exposing ``get_response`` / ``get_response_async`` for Agent."""
 
@@ -212,22 +372,52 @@ class _RegisteredProviderAdapter:
                 )
         elif self._mode == "openai_client":
             messages = _build_chat_messages(prompt, system_prompt, chat_history)
-            result = self._target.chat.completions.create(
-                model=self._model_id,
-                messages=messages,
-            )
-            if inspect.isawaitable(result):
-                from ..utils.async_bridge import run_coroutine_from_any_context
-                result = run_coroutine_from_any_context(result)
+            call_kwargs = _extract_openai_call_kwargs(kwargs)
+            execute_tool_fn = kwargs.get("execute_tool_fn")
+            max_iter = max(1, int(kwargs.get("max_iterations") or kwargs.get("max_iter") or 10))
+            result = None
+            for _ in range(max_iter):
+                result = self._target.chat.completions.create(
+                    model=self._model_id,
+                    messages=messages,
+                    **call_kwargs,
+                )
+                if inspect.isawaitable(result):
+                    from ..utils.async_bridge import run_coroutine_from_any_context
+                    result = run_coroutine_from_any_context(result)
+                msg = _extract_choice_message(result)
+                raw_tcs = (
+                    msg.get("tool_calls") if isinstance(msg, dict) else getattr(msg, "tool_calls", None)
+                ) if msg is not None else None
+                if not raw_tcs or not callable(execute_tool_fn):
+                    return _extract_response_text(result)
+                tool_calls = _normalize_tool_calls(raw_tcs)
+                content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
+                messages.append({"role": "assistant", "content": content or "", "tool_calls": tool_calls})
+                for tc in tool_calls:
+                    name = tc["function"]["name"]
+                    args = _parse_tool_args(tc["function"]["arguments"])
+                    tool_out = execute_tool_fn(name, args)
+                    if inspect.isawaitable(tool_out):
+                        from ..utils.async_bridge import run_coroutine_from_any_context
+                        tool_out = run_coroutine_from_any_context(tool_out)
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "name": name,
+                        "content": _serialize_tool_output(tool_out),
+                    })
             return _extract_response_text(result)
         elif self._mode == "generate":
             gen_fn = getattr(self._target, "generate", None)
             if callable(gen_fn):
-                return _extract_response_text(gen_fn(prompt))
+                args, call_kwargs = _prepare_generate_call(gen_fn, prompt, system_prompt, chat_history)
+                return _extract_response_text(gen_fn(*args, **call_kwargs))
             agen_fn = getattr(self._target, "generate_async", None)
             if callable(agen_fn):
                 from ..utils.async_bridge import run_coroutine_from_any_context
-                return _extract_response_text(run_coroutine_from_any_context(agen_fn(prompt)))
+                args, call_kwargs = _prepare_generate_call(agen_fn, prompt, system_prompt, chat_history)
+                return _extract_response_text(run_coroutine_from_any_context(agen_fn(*args, **call_kwargs)))
         raise AttributeError(
             f"Registered provider {type(self.provider).__name__!r} has no callable response method."
         )
@@ -259,21 +449,54 @@ class _RegisteredProviderAdapter:
                 )
         elif self._mode == "openai_client":
             messages = _build_chat_messages(prompt, system_prompt, chat_history)
+            call_kwargs = _extract_openai_call_kwargs(kwargs)
+            execute_tool_fn = kwargs.get("execute_tool_fn")
+            max_iter = max(1, int(kwargs.get("max_iterations") or kwargs.get("max_iter") or 10))
             create = self._target.chat.completions.create
-            if inspect.iscoroutinefunction(create):
-                result = await create(model=self._model_id, messages=messages)
-            else:
-                result = await asyncio.to_thread(create, model=self._model_id, messages=messages)
-                if inspect.isawaitable(result):
-                    result = await result
+            result = None
+            for _ in range(max_iter):
+                if inspect.iscoroutinefunction(create):
+                    result = await create(model=self._model_id, messages=messages, **call_kwargs)
+                else:
+                    result = await asyncio.to_thread(
+                        create, model=self._model_id, messages=messages, **call_kwargs
+                    )
+                    if inspect.isawaitable(result):
+                        result = await result
+                msg = _extract_choice_message(result)
+                raw_tcs = (
+                    msg.get("tool_calls") if isinstance(msg, dict) else getattr(msg, "tool_calls", None)
+                ) if msg is not None else None
+                if not raw_tcs or not callable(execute_tool_fn):
+                    return _extract_response_text(result)
+                tool_calls = _normalize_tool_calls(raw_tcs)
+                content = msg.get("content") if isinstance(msg, dict) else getattr(msg, "content", None)
+                messages.append({"role": "assistant", "content": content or "", "tool_calls": tool_calls})
+                for tc in tool_calls:
+                    name = tc["function"]["name"]
+                    args = _parse_tool_args(tc["function"]["arguments"])
+                    if inspect.iscoroutinefunction(execute_tool_fn):
+                        tool_out = await execute_tool_fn(name, args)
+                    else:
+                        tool_out = await asyncio.to_thread(execute_tool_fn, name, args)
+                        if inspect.isawaitable(tool_out):
+                            tool_out = await tool_out
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "name": name,
+                        "content": _serialize_tool_output(tool_out),
+                    })
             return _extract_response_text(result)
         elif self._mode == "generate":
             agen_fn = getattr(self._target, "generate_async", None)
             if callable(agen_fn):
-                return _extract_response_text(await agen_fn(prompt))
+                args, call_kwargs = _prepare_generate_call(agen_fn, prompt, system_prompt, chat_history)
+                return _extract_response_text(await agen_fn(*args, **call_kwargs))
             gen_fn = getattr(self._target, "generate", None)
             if callable(gen_fn):
-                return _extract_response_text(await asyncio.to_thread(gen_fn, prompt))
+                args, call_kwargs = _prepare_generate_call(gen_fn, prompt, system_prompt, chat_history)
+                return _extract_response_text(await asyncio.to_thread(gen_fn, *args, **call_kwargs))
         raise AttributeError(
             f"Registered provider {type(self.provider).__name__!r} has no callable async response method."
         )
@@ -324,3 +547,41 @@ def adapt_registered_provider(provider: Any, model_name: str) -> Optional[Any]:
         if client is not None:
             return _adapt_target(client, model_name, provider)
     return None
+
+
+_INTERNAL_AGENT_LLM_KEYS = (
+    "model",
+    "failover_manager",
+    "metrics",
+    "max_iter",
+    "web_search",
+    "web_fetch",
+    "prompt_caching",
+    "claude_memory",
+)
+
+
+def resolve_adapted_llm_provider(
+    model_name: Any,
+    params: Optional[Dict[str, Any]] = None,
+) -> Optional[Any]:
+    """Resolve and adapt a registered ``"provider/model"`` for Agent call sites.
+
+    Shared by ``Agent._ensure_llm_instance``, ``Agent._fallback_llm_for``, and
+    ``Agent.switch_model`` so registered providers work uniformly on initial
+    construction, per-turn overrides/fallbacks, and runtime model switches.
+    """
+    if not isinstance(model_name, str) or "/" not in model_name:
+        return None
+    provider_config = (
+        {
+            k: v
+            for k, v in (params or {}).items()
+            if k not in _INTERNAL_AGENT_LLM_KEYS and v is not None
+        }
+        or None
+    )
+    registered = resolve_llm_provider(model_name, provider_config)
+    if registered is None:
+        return None
+    return adapt_registered_provider(registered, model_name)
