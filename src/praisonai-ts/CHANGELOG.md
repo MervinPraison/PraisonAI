@@ -12,6 +12,9 @@ What changed in each release of the `praisonai` npm package.
 - **Changed:** your computer-use functions, except `execute` and `wait`, are waited for 30 seconds. Set `timeout` to change it.
 - **Changed:** with `PRAISONAI_HOME` set, skills are no longer also read from `~/.praison/skills`.
 - **Changed:** what an agent said in a workflow branch or loop item is still saved, but is not loaded as its own chat.
+- **Changed:** a server now refuses to copy an agent that has its own `chat`, `stream` or `start` function, such as
+  an arrow function in a subclass, because the copies would share one conversation. Give a function that makes
+  the agent: `agents: [() => new MyAgent()]`.
 - `planning.tools` lets the planner look things up before it writes the plan.
 - `new AgentOS({ agents: [() => new MyAgent()] })` serves a class with `#private` fields.
 - New `triageDecision()`, `DecisionTriageRouter` and `asystemOne()`; `triagedStart()` also returns the confidence.
@@ -20,6 +23,7 @@ What changed in each release of the `praisonai` npm package.
 - `FastContext` scores its sources for every question. The scores of the first question were kept, so each later one
   got the text that matched the first. Two different questions can no longer share a cached answer, and
   registering or clearing sources drops the cached ones.
+- Fixed: `MCP` over SSE now uses the sign-in that you saved for the server.
 - Fixed: ignore rules no longer bring back a file from an excluded folder, as in git; rerankers no longer call their
   provider for an empty list; `createMCP()` closes its client when it cannot connect.
 
